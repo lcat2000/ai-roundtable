@@ -62,6 +62,7 @@ DEFAULT_CONFIG = {
     "session_max_tokens": 120000,   # 單一話題的 token 上限（三家合計）
     "web_search_default": False,    # 啟動時「上網查資料」預設開關
     "deep_thinking_default": False, # 啟動時「深度思考」預設開關
+    "unlimited_default": False,     # 啟動時「不設上限」預設開關（不擋每日／每場上限，各平台額度仍有效）
     "extended_timeout_seconds": 480,     # 開啟上網或深度思考時的單次逾時
     "extended_budget_multiplier": 2.5,   # 開啟上網或深度思考時，每場 token 上限放大倍數
     "participants": [
@@ -801,6 +802,7 @@ class Room:
         # 上網／深度思考：跨話題保留，隨時可切換（從下一位發言開始生效）
         self.web = bool(cfg.get("web_search_default"))
         self.deep = bool(cfg.get("deep_thinking_default"))
+        self.unlimited = bool(cfg.get("unlimited_default"))
         self._reset()
 
     def _reset(self):
@@ -850,7 +852,7 @@ class Room:
         return self.thread is not None and self.thread.is_alive()
 
     def modes_text(self):
-        on = [x for x, v in (("上網查資料", self.web), ("深度思考", self.deep)) if v]
+        on = [x for x, v in (("上網查資料", self.web), ("深度思考", self.deep), ("不設上限", self.unlimited)) if v]
         return "、".join(on) if on else "標準模式（不上網、低思考強度）"
 
     def start(self, topic, rounds, web=None, deep=None):
@@ -869,9 +871,15 @@ class Room:
             self._add("sys", "", f"新話題：{self.topic}　（{self.modes_text()}）")
             return self._launch(rounds)
 
-    def set_options(self, web=None, deep=None):
+    def set_options(self, web=None, deep=None, unlimited=None):
         with self.lock:
             changed = []
+            if unlimited is not None and bool(unlimited) != self.unlimited:
+                self.unlimited = bool(unlimited)
+                if self.unlimited:
+                    self.disabled = {k: v for k, v in self.disabled.items() if "上限" not in v}
+                changed.append("開啟不設上限（圓桌不再擋每日與每場上限，各平台自己的額度仍然有效）"
+                               if self.unlimited else "關閉不設上限（恢復每日與每場上限）")
             if web is not None and bool(web) != self.web:
                 self.web = bool(web)
                 changed.append(("開啟" if self.web else "關閉") + "上網查資料")
@@ -884,6 +892,9 @@ class Room:
         return None
 
     def session_cap(self):
+        """每場 token 上限；0 = 不設上限。"""
+        if self.unlimited:
+            return 0
         mult = self.cfg.get("extended_budget_multiplier", 2.5) if (self.web or self.deep) else 1
         return int(self.cfg["session_max_tokens"] * mult)
 
@@ -918,8 +929,12 @@ class Room:
             kill_tree(proc)
         return None
 
+    def round_cap(self):
+        """同一話題最多幾輪；不設上限時只限制一次最多排 99 輪。"""
+        return self.rounds_done + 99 if self.unlimited else self.cfg["max_rounds_per_session"]
+
     def _launch(self, rounds):
-        cap = self.cfg["max_rounds_per_session"]
+        cap = self.round_cap()
         if self.rounds_done >= cap:
             return f"這個話題已經聊滿 {cap} 輪（每場上限），請開新話題，或到 config.json 調高 max_rounds_per_session"
         rounds = max(1, min(int(rounds or 1), cap - self.rounds_done))
@@ -947,13 +962,14 @@ class Room:
                         break
                     if p["name"] in self.disabled:
                         continue
-                    reason = block_reason(p, self.usage)
+                    reason = None if self.unlimited else block_reason(p, self.usage)
                     if reason:
                         with self.lock:
                             self.disabled[p["name"]] = reason
                             self._add("sys", "", f"{p['name']} {reason}，今天先不讓它發言。")
                         continue
-                    if self.session_tokens >= self.session_cap():
+                    cap = self.session_cap()
+                    if cap and self.session_tokens >= cap:
                         ended_by = f"本話題已用掉約 {self.session_tokens:,} tokens，達到每場上限，自動停止。"
                         self.stop_event.set()
                         break
@@ -1062,17 +1078,19 @@ class Room:
                     label += f" · {model}"
                 parts.append({
                     "name": p["name"], "color": p["color"], "label": label,
-                    "enabled": p["enabled"], "disabled": self.disabled.get(p["name"]) or block_reason(p, self.usage),
+                    "enabled": p["enabled"],
+                    "disabled": self.disabled.get(p["name"]) or (None if self.unlimited else block_reason(p, self.usage)),
                     "calls": u["calls"], "max_calls": p["daily_max_calls"],
                     "tokens": u["tokens"], "max_tokens": p["daily_max_tokens"],
                 })
             return {
                 "session": self.session, "status": self.status, "topic": self.topic,
                 "current": self.current, "rounds_done": self.rounds_done,
-                "rounds_target": self.rounds_target, "max_rounds": self.cfg["max_rounds_per_session"],
+                "rounds_target": self.rounds_target,
+                "max_rounds": 99 if self.unlimited else self.cfg["max_rounds_per_session"],
                 "default_rounds": self.cfg["default_rounds"],
                 "session_tokens": self.session_tokens, "session_max_tokens": self.session_cap(),
-                "web": self.web, "deep": self.deep,
+                "web": self.web, "deep": self.deep, "unlimited": self.unlimited,
                 "demo": self.demo, "participants": parts,
                 "messages": [m for m in self.messages if m["id"] > since],
                 "transcript": str(self.transcript.relative_to(HERE)) if self.transcript else "",
@@ -1307,13 +1325,15 @@ button:disabled{opacity:.4;cursor:default}
  border:1px solid var(--line);border-radius:99px;padding:4px 12px;background:var(--bg)}
 .tg input{margin:0;accent-color:var(--ink)}
 .tg.on{border-color:var(--ink);font-weight:600}
+.tg.warn.on{border-color:var(--warn);color:var(--warn)}
+.badge.warn{background:#b4442f22;color:var(--warn)}
 .tgnote{font-size:12px;color:var(--muted)}
 .mode{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
 .mode.on{color:var(--ink);border-color:var(--ink)}
 #toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:9px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
 #toast.on{opacity:.95}
 </style></head><body>
-<header><div class="brand">AI 圓桌</div><span id="demo" class="badge" hidden>示範模式・零 token</span><span id="status" class="pill">連線中…</span></header>
+<header><div class="brand">AI 圓桌</div><span id="demo" class="badge" hidden>示範模式・零 token</span><span id="unl" class="badge warn" hidden>不設上限</span><span id="status" class="pill">連線中…</span></header>
 <section id="people"></section>
 <div id="topicbar"><span>主題</span><span id="topic">（尚未開始）</span><span id="modes"></span><span id="meter"></span><span id="tfile"></span></div>
 <main id="log"><div class="wrap" id="wrap"><div class="empty" id="empty">在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止</div><div id="typing" hidden></div></div></main>
@@ -1321,6 +1341,7 @@ button:disabled{opacity:.4;cursor:default}
  <div class="row toggles">
   <label class="tg" id="webTg" title="讓 AI 需要時上網搜尋最新資料；每則用量可能多數倍"><input type="checkbox" id="webIn">上網查資料</label>
   <label class="tg" id="deepTg" title="提高思考強度（Gemini 換成 high 版本）；回覆較慢、用量較多"><input type="checkbox" id="deepIn">深度思考</label>
+  <label class="tg warn" id="limTg" title="圓桌不再擋每日與每場上限；各平台自己的額度仍然有效，用量照樣記錄"><input type="checkbox" id="limIn">不設上限</label>
   <span class="tgnote">開啟後回覆較慢、用量明顯增加；對談中切換會從下一位開始生效</span>
  </div>
  <div class="row"><input type="text" id="topicIn" maxlength="500" placeholder="新話題，例如：AI 代理人該不該擁有自己的錢包？">
@@ -1367,10 +1388,11 @@ function render(s){
   $('#webIn').checked=!!s.web;$('#deepIn').checked=!!s.deep;
   $('#webTg').classList.toggle('on',!!s.web);$('#deepTg').classList.toggle('on',!!s.deep);
   $('#modes').innerHTML=s.topic?`<span class="mode ${s.web?'on':''}">${s.web?'上網：開':'上網：關'}</span> <span class="mode ${s.deep?'on':''}">${s.deep?'深度思考：開':'深度思考：關'}</span>`:'';
-  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)} / ${k(s.session_max_tokens)} tokens`:'';
+  $('#limIn').checked=!!s.unlimited;$('#limTg').classList.toggle('on',!!s.unlimited);$('#unl').hidden=!s.unlimited;
+  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:' tokens（不設上限）'):'';
   const tf=$('#tfile');tf.textContent=s.transcript?`逐字稿：${s.transcript}`:'';tf.title=s.transcript||'';
   $('#people').innerHTML=s.participants.map(p=>{
-    const lim=(p.max_calls?`${p.calls}/${p.max_calls} 次`:`${p.calls} 次`)+`・≈${k(p.tokens)}`+(p.max_tokens?`/${k(p.max_tokens)}`:'')+' tok';
+    const lim=(p.max_calls&&!s.unlimited?`${p.calls}/${p.max_calls} 次`:`${p.calls} 次`)+`・≈${k(p.tokens)}`+(p.max_tokens&&!s.unlimited?`/${k(p.max_tokens)}`:'')+' tok';
     const why=!p.enabled?'未啟用':(p.disabled||'');
     return `<div class="chip ${why?'off':''}" style="--c:${esc(p.color)}"><span class="dot"></span><b>${esc(p.name)}</b><span class="sub">${esc(p.label)}</span><span class="use">今日 ${lim}</span>${why?`<span class="why">${esc(why)}</span>`:''}</div>`}).join('');
   const near=log.scrollHeight-log.scrollTop-log.clientHeight<160;
@@ -1393,6 +1415,9 @@ $('#startBtn').onclick=async()=>{const t=$('#topicIn').value.trim();if(!t){toast
 $('#moreBtn').onclick=()=>api('/api/more',{rounds:1});
 $('#webIn').onchange=e=>{$('#webTg').classList.toggle('on',e.target.checked);api('/api/options',{web:e.target.checked})};
 $('#deepIn').onchange=e=>{$('#deepTg').classList.toggle('on',e.target.checked);api('/api/options',{deep:e.target.checked})};
+$('#limIn').onchange=e=>{const on=e.target.checked;
+  if(on&&!confirm('開啟「不設上限」後，圓桌不會再擋每日與每場上限，只剩各平台自己的額度。\n用量照樣記錄，連續出錯仍會自動暫停。確定要開啟嗎？')){e.target.checked=false;return}
+  $('#limTg').classList.toggle('on',on);api('/api/options',{unlimited:on})};
 $('#stopBtn').onclick=()=>api('/api/stop');
 $('#exportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export';document.body.appendChild(a);a.click();a.remove();
   toast('分享頁已下載；transcripts 資料夾裡也另存了一份')};
@@ -1480,7 +1505,7 @@ class Handler(BaseHTTPRequestHandler):
             err = room.start(body.get("topic"), body.get("rounds") or room.cfg["default_rounds"],
                              body.get("web"), body.get("deep"))
         elif path == "/api/options":
-            err = room.set_options(body.get("web"), body.get("deep"))
+            err = room.set_options(body.get("web"), body.get("deep"), body.get("unlimited"))
         elif path == "/api/more":
             err = room.more(body.get("rounds") or 1)
         elif path == "/api/say":
@@ -1607,6 +1632,7 @@ def main():
     ap.add_argument("--rounds", type=int, help="輪數（一輪 = 每位各講一次）")
     ap.add_argument("--web", action="store_true", help="一開始就開啟「上網查資料」")
     ap.add_argument("--deep", action="store_true", help="一開始就開啟「深度思考」")
+    ap.add_argument("--no-limits", action="store_true", help="一開始就開啟「不設上限」（各平台額度仍有效）")
     ap.add_argument("--port", type=int, help="網頁埠號")
     ap.add_argument("--no-browser", action="store_true", help="不要自動開瀏覽器")
     args = ap.parse_args()
@@ -1637,6 +1663,8 @@ def main():
         cfg["web_search_default"] = True
     if args.deep:
         cfg["deep_thinking_default"] = True
+    if args.no_limits:
+        cfg["unlimited_default"] = True
     room = Room(cfg, usage, demo=args.demo)
     host, port = cfg["host"], int(cfg["port"])
     try:

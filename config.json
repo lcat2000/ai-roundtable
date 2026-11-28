@@ -13,6 +13,7 @@
   "session_max_tokens": 120000,
   "web_search_default": false,
   "deep_thinking_default": false,
+  "unlimited_default": false,
   "extended_timeout_seconds": 480,
   "extended_budget_multiplier": 2.5,
   "participants": [

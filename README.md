@@ -117,6 +117,7 @@ python roundtable.py --check --live   # 每家實際送一句測試（各花 1 �
 ```bash
 python roundtable.py --demo                 # 示範模式：假回覆，零 token，先看介面
 python roundtable.py --web --deep           # 一開始就開啟上網查資料與深度思考
+python roundtable.py --no-limits            # 一開始就開啟「不設上限」（見下方說明）
 python roundtable.py --topic "AI 會取代資安稽核員嗎？" --rounds 3
 python roundtable.py --usage                # 顯示今天各家用量
 python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成分享頁
@@ -129,6 +130,7 @@ python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成
 | 再聊一輪 | 同一個話題再多一輪 |
 | 停止 | 立刻中止正在進行的呼叫 |
 | 上網查資料／深度思考 | 見下一節 |
+| 不設上限 | 見「不設上限模式」 |
 | 匯出分享頁 | 把這場對談存成一個獨立的 HTML 檔（見「分享對談」） |
 
 上方的卡片顯示每位今天的用量（次數 / token），到上限會標紅並自動跳過。
@@ -157,6 +159,18 @@ python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成
 - 開啟任一個開關時，單次逾時延長到 480 秒、每場 token 上限放大 2.5 倍；**每日上限不變**。
 - 用量：搜尋結果會塞進輸入、深度思考會多出思考 token，每則可能是平常的 2～5 倍，建議需要時才開。
 - Gemini 讀完整網頁：Antigravity 預設「讀取網址」要人工同意，非互動模式會自動拒絕，所以 Gemini 主要靠搜尋結果摘要。若要讓它讀網頁內文，在 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow` 加上 `"read_url(*)"`（會套用到你所有的 agy 使用，請自行評估）。
+
+---
+
+## 不設上限模式
+
+想讓它們一直聊下去時，勾選網頁下方的「**不設上限**」（會先跳出確認），或用 `--no-limits` 啟動。
+
+- 圓桌**不再擋**：每家的每日呼叫次數與 token 上限、每場 token 上限、每場 8 輪的限制（一次仍最多排 99 輪）。
+- **照樣有效**：各平台自己的額度與速率限制（例如 Claude 的 5 小時與每週上限）。平台回報額度用完時，那一家連續出錯 2 次就會自動暫停。
+- 用量**照樣記錄**在 `usage.json`，關掉開關後，今天已用的次數會立刻重新被上限擋下。
+- 若你在平台上開了額外用量或點數，超過方案額度後可能改按用量計費，這個模式不會幫你擋。
+- 網頁上方會出現紅色「不設上限」標記，避免忘了關。
 
 ---
 
@@ -194,6 +208,7 @@ python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成
 | `timeout_seconds` | 240 | 單次呼叫逾時 |
 | `session_max_tokens` | 120000 | 每個話題的 token 上限（三家合計） |
 | `web_search_default` / `deep_thinking_default` | false / false | 啟動時兩個開關的預設值 |
+| `unlimited_default` | false | 啟動時「不設上限」的預設值 |
 | `extended_timeout_seconds` | 480 | 開啟上網或深度思考時的單次逾時 |
 | `extended_budget_multiplier` | 2.5 | 開啟上網或深度思考時，每場 token 上限的放大倍數 |
 | `host` / `port` | 127.0.0.1 / 8765 | 網頁位址 |

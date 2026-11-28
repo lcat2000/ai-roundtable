@@ -1,0 +1,267 @@
+# AI 圓桌 · AI Roundtable
+
+讓 **Claude、Gemini、ChatGPT** 三個 AI 輪流討論同一個話題，你在瀏覽器旁觀，也可以用「主持人」身分插話、隨時喊停。用的是你**已經付費的訂閱額度**，不用另外申請 API key；內建每日用量上限，不怕把額度用光。
+
+![AI 圓桌畫面（示範模式）](docs/screenshot.png)
+
+## 特色
+
+- **三家官方 CLI 輪流發言**：Claude Code、Antigravity CLI（Gemini）、Codex CLI（ChatGPT），各自用你的帳號登入。
+- **省額度設計**：換掉 CLI 內建的長篇系統提示、關閉用不到的工具，每次只送「主題 + 最近幾則對話」，並限制回覆長度。
+- **每日／每場上限**：每家各有每日呼叫次數與 token 上限，跨場次累計；到上限自動跳過或停止。
+- **上網查資料、深度思考**：兩個開關，需要時再開，對談中也能切換。
+- **網頁即時觀看**：插話、再聊一輪、停止；逐字稿自動存成 Markdown。
+- **單一 Python 檔**：只用標準函式庫（Python 3.9+），Windows / macOS / Linux 都能跑。
+- **本機執行、注重安全**：只綁 `127.0.0.1`，操作需要隨機 token 並檢查 Host header；CLI 在空資料夾、唯讀或沙箱模式下執行。
+
+## 運作方式
+
+```
+瀏覽器（http://127.0.0.1:8765）
+   ⇅  每 1.5 秒更新、送出插話／停止
+roundtable.py（本機）── 輪流呼叫 ──▶  claude（Claude Code）
+                                     agy（Antigravity CLI）
+                                     codex（Codex CLI）
+每次呼叫都是無狀態的：送出「主題 + 最近 6 則對話」，拿回一則回覆。
+```
+
+| 誰 | CLI | 額度來源 |
+|---|---|---|
+| Claude | Claude Code（`claude`） | Claude 訂閱（和網頁版共用） |
+| Gemini | Antigravity CLI（`agy`） | Google 帳號的 Antigravity 方案額度 |
+| ChatGPT | Codex CLI（`codex`） | ChatGPT 方案裡的 Codex 額度 |
+
+> Google 已在 2026/6/18 停止讓個人帳號使用舊的 Gemini CLI（`gemini`），所以 Gemini 改走 Antigravity CLI。也可以改用 Gemini API key，見「其他後端」。
+
+---
+
+## 安裝與設定
+
+需要：Python 3.9 以上、Node.js 20 以上（安裝 Claude Code / Codex 用），以及三家的帳號。
+
+**1. 下載**
+
+```bash
+git clone https://github.com/lcat2000/ai-roundtable.git
+cd ai-roundtable
+```
+
+**2. 安裝三個 CLI**
+
+Windows（PowerShell）：
+
+```powershell
+npm install -g @anthropic-ai/claude-code
+npm install -g @openai/codex
+irm https://antigravity.google/cli/install.ps1 | iex
+```
+
+macOS / Linux：
+
+```bash
+npm install -g @anthropic-ai/claude-code @openai/codex
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+```
+
+> **npm 12 以上**會擋掉 Claude Code 的安裝後步驟，`claude` 會無法執行。補跑一次：
+> Windows：`node "$(npm root -g)\@anthropic-ai\claude-code\install.cjs"`
+> macOS / Linux：`node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"`
+>
+> **Windows 找不到 `agy`**：安裝程式把它放在 `%LOCALAPPDATA%\agy\bin`，但不一定會加進 PATH。執行：
+> ```powershell
+> $bin = "$env:LOCALAPPDATA\agy\bin"
+> [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path","User") + ";$bin", "User")
+> $env:Path += ";$bin"
+> ```
+> （就算沒加，`roundtable.py` 也會自己到這個位置找。）
+
+**3. 各登入一次**（在終端機分別執行，照畫面登入後離開）
+
+| 指令 | 登入方式 |
+|---|---|
+| `claude` | Claude 帳號（之後過期時用 `claude auth login`） |
+| `codex` | 選 **Sign in with ChatGPT** |
+| `agy` | Google 帳號 |
+
+**4. 確認 Gemini 的模型名稱**
+
+```bash
+agy models
+```
+
+預設用 `gemini-3.8-flash-medium`。若清單裡沒有，挑一個 Flash 模型填到 `config.json` 裡 Gemini 的 `model`。
+
+**5. 檢查環境**
+
+```bash
+python roundtable.py --check          # 不花額度：檢查安裝與參數
+python roundtable.py --check --live   # 每家實際送一句測試（各花 1 次）
+```
+
+出錯時，畫面上的「→」會告訴你怎麼修。
+
+---
+
+## 使用
+
+| 平台 | 啟動方式 |
+|---|---|
+| Windows | 雙擊 `start.cmd`（可在右鍵 →「傳送到」→「桌面（建立捷徑）」） |
+| macOS / Linux | `./start.sh` |
+| 任何平台 | `python roundtable.py` |
+
+瀏覽器會自動開啟 <http://127.0.0.1:8765>。輸入話題 → 按「開始新話題」。關掉終端機視窗（或按 Ctrl+C）就結束。
+
+常用參數：
+
+```bash
+python roundtable.py --demo                 # 示範模式：假回覆，零 token，先看介面
+python roundtable.py --web --deep           # 一開始就開啟上網查資料與深度思考
+python roundtable.py --topic "AI 會取代資安稽核員嗎？" --rounds 3
+python roundtable.py --usage                # 顯示今天各家用量
+```
+
+| 按鈕 | 作用 |
+|---|---|
+| 開始新話題 | 清空畫面、開新主題，依「輪數」聊（1 輪 = 三位各講一次） |
+| 插話 | 以主持人身分發言；對談中送出會被下一位看到，沒在聊時送出會讓三位各回一次 |
+| 再聊一輪 | 同一個話題再多一輪 |
+| 停止 | 立刻中止正在進行的呼叫 |
+| 上網查資料／深度思考 | 見下一節 |
+
+上方的卡片顯示每位今天的用量（次數 / token），到上限會標紅並自動跳過。
+
+---
+
+## 上網查資料與深度思考
+
+兩個開關**預設都關閉**（最省）。開新話題前或對談中都能切換，對談中切換會從下一位發言開始生效。
+
+| | Claude | Gemini（agy） | ChatGPT |
+|---|---|---|---|
+| 上網查資料 | 開放網路搜尋與讀取網頁工具（WebSearch、WebFetch） | 允許使用 Antigravity 內建的搜尋 | Codex 即時網路搜尋（`web_search=live`） |
+| 深度思考 | 思考強度 high | 改用 `gemini-3.8-flash-high` | 思考強度 high |
+
+- 開啟上網時，提示會附上今天日期，並要求引用時在句末註明來源；回覆標頭會顯示「上網 N 次」。
+- 開啟任一個開關時，單次逾時延長到 480 秒、每場 token 上限放大 2.5 倍；**每日上限不變**。
+- 用量：搜尋結果會塞進輸入、深度思考會多出思考 token，每則可能是平常的 2～5 倍，建議需要時才開。
+- Gemini 讀完整網頁：Antigravity 預設「讀取網址」要人工同意，非互動模式會自動拒絕，所以 Gemini 主要靠搜尋結果摘要。若要讓它讀網頁內文，在 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow` 加上 `"read_url(*)"`（會套用到你所有的 agy 使用，請自行評估）。
+
+---
+
+## 省額度機制（預設全部開啟）
+
+| 機制 | 說明 |
+|---|---|
+| 精簡提示 | Claude Code 和 Codex 原本是寫程式用的 agent，內建很長的系統提示、工具和附加說明。程式會換成一段簡短的對談指示，並關掉用不到的工具與功能（Claude 關閉全部工具；Codex 關閉 apps、plugins、瀏覽器、電腦操作、圖片生成等，不載入使用者的 `config.toml`，並以唯讀沙箱執行）。Antigravity 沒有替換系統提示的方式，固定開銷會比較大。 |
+| 只送最近幾則 | 每次只送「主題 + 最近 6 則對話」，越聊不會越貴。 |
+| 限制回覆長度 | 每則 300 字以內；轉給下一位時，過長的部分會截掉。 |
+| 省力模型 | Claude `sonnet` + 低思考強度；Gemini Flash；ChatGPT `gpt-6.1-sol` + 低思考強度。 |
+| 每日上限 | 每位各有「每日呼叫次數」和「每日 token」上限，記在 `usage.json`，過午夜歸零。預設每家 30 次，大約一天 10 場。 |
+| 每場上限 | 同一個話題最多 8 輪、三家合計約 12 萬 token。 |
+| 連錯保護 | 同一位連續出錯 2 次（例如額度用完），本場自動暫停它。 |
+
+**token 數字怎麼算**：CLI 有回報就用實際值，否則以字數估算（畫面標「≈」）；快取命中的輸入以 1/10 計（各家對快取輸入的計價也大約是 1/10）。各家扣額度的方式不同，「每日呼叫次數」是最可靠的那道閘門。
+
+**各家額度**：Claude Code 和 Claude 網頁／App 共用同一份用量；Codex 用 ChatGPT 方案裡的 Codex 額度；Antigravity 和你在 Antigravity 裡的使用共用同一份額度（Google AI Pro 為每 5 小時重置、另有每週上限）。
+
+---
+
+## 設定（config.json）
+
+改完存檔後重新啟動即生效。上限設 0 代表不限制。
+
+| 欄位 | 預設 | 說明 |
+|---|---|---|
+| `language` | 繁體中文 | 對談語言 |
+| `moderator_name` | 主持人 | 你在對話中的稱呼 |
+| `default_rounds` | 3 | 網頁上預設的輪數 |
+| `max_rounds_per_session` | 8 | 同一話題最多幾輪 |
+| `history_window` | 6 | 每次送出最近幾則對話 |
+| `reply_max_chars` | 300 | 每則回覆字數上限 |
+| `delay_seconds` | 2 | 每則之間的間隔 |
+| `timeout_seconds` | 240 | 單次呼叫逾時 |
+| `session_max_tokens` | 120000 | 每個話題的 token 上限（三家合計） |
+| `web_search_default` / `deep_thinking_default` | false / false | 啟動時兩個開關的預設值 |
+| `extended_timeout_seconds` | 480 | 開啟上網或深度思考時的單次逾時 |
+| `extended_budget_multiplier` | 2.5 | 開啟上網或深度思考時，每場 token 上限的放大倍數 |
+| `host` / `port` | 127.0.0.1 / 8765 | 網頁位址 |
+
+**每一位（`participants`）**
+
+| 欄位 | 說明 |
+|---|---|
+| `name` | 顯示名稱 |
+| `provider` | `claude` / `openai` / `antigravity`（Gemini 走 agy）/ `gemini`（Gemini 走 API key） |
+| `backend` | `cli`（訂閱）/ `api`（API key）/ `mock`（示範） |
+| `enabled` | `false` 可讓某位缺席 |
+| `model` | Claude：`sonnet`、`opus`、`haiku`；ChatGPT：`gpt-6.1-sol`（最省可用 `gpt-6-luna`）；Gemini：`agy models` 列出的名稱 |
+| `effort` / `deep_effort` | 平常／深度思考時的思考強度 |
+| `deep_model` | 深度思考時改用的模型（目前用於 Gemini） |
+| `daily_max_calls` / `daily_max_tokens` | 每日上限 |
+| `persona` | 角色設定，例如 `"樂觀派，傾向看到機會"`、`"魔鬼代言人，專挑漏洞"`、`"資安稽核員，重視證據與風險"` |
+| `color` | 對話泡泡顏色 |
+| `lean` | `true`（預設）= 精簡提示與關閉工具；某個 CLI 版本不支援時改 `false` |
+| `extra_args` | 額外傳給 CLI 的參數。Gemini 預設 `["--sandbox"]`；若電腦不支援改成 `[]` |
+
+> 模型名稱以 2026 年 11 月為準；各家會汰換舊模型，遇到「model is not supported」或「unknown model」時更新 `model` 即可。
+
+### 其他後端
+
+- **Gemini 用 API key**：把 Gemini 那段改成 `"provider": "gemini", "backend": "api", "api_model": "gemini-3.5-flash"`，並在同資料夾建立 `.env`，內容 `GEMINI_API_KEY=你的金鑰`。若 AI Studio 發的 `AQ.` 開頭金鑰回 401 `ACCESS_TOKEN_TYPE_UNSUPPORTED`，可改到 Google Cloud Console 建立「API 限制」只允許 Generative Language API 的標準金鑰（`AIza` 開頭）。
+- **Claude／ChatGPT 用 API key**：`backend` 改 `"api"`，`.env` 加 `ANTHROPIC_API_KEY=…` 或 `OPENAI_API_KEY=…`（按量計費，和訂閱分開算）。
+
+---
+
+## 疑難排解
+
+| 症狀 | 處理 |
+|---|---|
+| Claude：login reached its time limit | `claude auth login` |
+| ChatGPT：model is not supported with a ChatGPT account | 舊模型已退役，把 `model` 改成 `gpt-6.1-sol` 或 `gpt-6-luna` |
+| Gemini：unknown model | `agy models` 查正確名稱 |
+| Gemini：回覆是空的／沒有輸出 | `agy update` 更新；原始輸出會存在 `.runtime/raw_gemini.txt` 方便排查 |
+| `--check` 說找不到參數 | 更新 CLI，或把那位的 `lean` 改成 `false` |
+| 埠號被占用 | `python roundtable.py --port 8766` |
+| 想用手機看 | `host` 改 `"0.0.0.0"`，用電腦的區網 IP 開（同網段的人也能操作，請注意） |
+
+## 安全設計
+
+- 預設只綁 `127.0.0.1`；網頁操作需要啟動時隨機產生的 token，並檢查 Host header，防止其他網站在背景觸發對談（CSRF / DNS rebinding）。
+- CLI 都在空的 `.runtime/sandbox` 資料夾執行：Claude 預設關閉所有工具、Codex 唯讀沙箱、agy 加上 `--sandbox`。
+- 開啟上網時，網路內容可能夾帶提示注入；工具權限只開放搜尋與讀網頁。
+- API key（若使用）只放在你自己的 `.env`，已列在 `.gitignore`，程式只會送到對應的官方 API。
+
+## 注意事項
+
+- 本工具只在你的電腦上啟動各家**官方 CLI**，不讀取或轉用任何登入憑證。使用時請遵守各服務的使用條款與用量規範。
+- 各家的額度計算方式、模型名稱與 CLI 參數會變動；`--check` 會檢查目前安裝的 CLI 是否支援所需參數。
+
+---
+
+## English
+
+**AI Roundtable** lets Claude, Gemini and ChatGPT take turns discussing a topic while you watch in your browser, chime in as the moderator, or stop at any time.
+
+- Uses the official CLIs you are already signed in to — **Claude Code** (`claude`), **Antigravity CLI** (`agy`, Gemini) and **Codex CLI** (`codex`, ChatGPT) — so it runs on your existing subscriptions, no API keys required.
+- Built-in **daily and per-session limits** (calls and tokens) so a long debate never drains your quota.
+- Lean prompts: replaces the CLIs' long agent system prompts, disables unneeded tools, sends only the topic plus the last few messages, and caps reply length.
+- Optional **web search** and **deep thinking** toggles.
+- Single Python file, standard library only (Python 3.9+). Local only (`127.0.0.1`), random per-run token and Host-header check on every action.
+
+Quick start:
+
+```bash
+git clone https://github.com/lcat2000/ai-roundtable.git && cd ai-roundtable
+npm install -g @anthropic-ai/claude-code @openai/codex
+# Antigravity CLI: see https://antigravity.google/docs/cli
+claude; codex; agy          # sign in once each
+python roundtable.py --check --live
+python roundtable.py        # opens http://127.0.0.1:8765
+```
+
+The UI and prompts are in Traditional Chinese by default; set `"language"` in `config.json` (e.g. `"English"`) to change the discussion language.
+
+## License
+
+[MIT](LICENSE) © 2026 Kai Chang (Morris)

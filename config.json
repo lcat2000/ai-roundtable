@@ -1,0 +1,61 @@
+{
+  "_說明": "改完存檔、重新啟動 roundtable.py 即生效。上限設 0 代表不限制。backend：cli（用已登入的 CLI，走訂閱額度；Gemini 用 provider \"antigravity\" 走 Antigravity 方案額度）、api（用 API key，按量計費）、mock（示範，零 token）。「上網查資料」和「深度思考」可在網頁上隨時切換；deep_effort / deep_model 是深度思考時改用的強度或模型。詳見 README.md。",
+  "host": "127.0.0.1",
+  "port": 8765,
+  "language": "繁體中文",
+  "moderator_name": "主持人",
+  "default_rounds": 3,
+  "max_rounds_per_session": 8,
+  "history_window": 6,
+  "reply_max_chars": 300,
+  "delay_seconds": 2,
+  "timeout_seconds": 240,
+  "session_max_tokens": 120000,
+  "web_search_default": false,
+  "deep_thinking_default": false,
+  "extended_timeout_seconds": 480,
+  "extended_budget_multiplier": 2.5,
+  "participants": [
+    {
+      "name": "Claude",
+      "provider": "claude",
+      "backend": "cli",
+      "enabled": true,
+      "model": "sonnet",
+      "effort": "low",
+      "deep_effort": "high",
+      "daily_max_calls": 30,
+      "daily_max_tokens": 150000,
+      "color": "#D97757",
+      "persona": ""
+    },
+    {
+      "name": "Gemini",
+      "provider": "antigravity",
+      "backend": "cli",
+      "enabled": true,
+      "model": "gemini-3.8-flash-medium",
+      "deep_model": "gemini-3.8-flash-high",
+      "extra_args": [
+        "--sandbox"
+      ],
+      "daily_max_calls": 30,
+      "daily_max_tokens": 300000,
+      "color": "#4C8DF6",
+      "persona": ""
+    },
+    {
+      "name": "ChatGPT",
+      "provider": "openai",
+      "backend": "cli",
+      "enabled": true,
+      "model": "gpt-6.1-sol",
+      "effort": "low",
+      "deep_effort": "high",
+      "daily_max_calls": 30,
+      "daily_max_tokens": 200000,
+      "color": "#10A37F",
+      "persona": ""
+    }
+  ]
+}

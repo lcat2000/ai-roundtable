@@ -1,0 +1,14 @@
+# 執行時自動產生（每日用量、逐字稿、暫存）
+usage.json
+usage.tmp
+usage.broken.json
+transcripts/
+.runtime/
+
+# API 金鑰
+.env
+
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -119,6 +119,7 @@ python roundtable.py --demo                 # 示範模式：假回覆，零 tok
 python roundtable.py --web --deep           # 一開始就開啟上網查資料與深度思考
 python roundtable.py --topic "AI 會取代資安稽核員嗎？" --rounds 3
 python roundtable.py --usage                # 顯示今天各家用量
+python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成分享頁
 ```
 
 | 按鈕 | 作用 |
@@ -128,8 +129,18 @@ python roundtable.py --usage                # 顯示今天各家用量
 | 再聊一輪 | 同一個話題再多一輪 |
 | 停止 | 立刻中止正在進行的呼叫 |
 | 上網查資料／深度思考 | 見下一節 |
+| 匯出分享頁 | 把這場對談存成一個獨立的 HTML 檔（見「分享對談」） |
 
 上方的卡片顯示每位今天的用量（次數 / token），到上限會標紅並自動跳過。
+
+### 分享對談
+
+`http://127.0.0.1:8765` 只有你自己的電腦打得開，要分享請用「**匯出分享頁**」：按一下就下載一個獨立的 HTML 檔，樣式和網頁一樣（支援深色模式、手機），可以直接寄給別人、上傳到網站或放進 GitHub Pages。`transcripts/` 裡也會另存一份同名 `.html`。
+
+- 分享頁只有對談內容：話題、與會者、每則發言（含「上網 N 次」「深度思考」標記），不含用量數字、錯誤訊息或任何程式碼。
+- AI 的回覆一律當純文字處理（HTML 會被跳脫），網址會變成連結，分享出去不會執行任何東西。
+- 之前聊過的場次：`python roundtable.py --export transcripts/xxx.md`，在同一個資料夾產生 `.html`。
+- **不要**把 8765 埠開放到區網或用 ngrok 之類的工具開到外網：那個頁面能開新話題、插話，等於讓別人用你的額度。
 
 ---
 

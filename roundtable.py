@@ -37,7 +37,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE / ".runtime"
@@ -1030,6 +1030,24 @@ class Room:
                       web=int((info or {}).get("searches") or 0), deep=deep)
             return True
 
+    def export_html(self):
+        """目前這場對談的分享頁：回傳 (檔名, HTML)，並在逐字稿旁另存一份。"""
+        with self.lock:
+            msgs = [dict(m) for m in self.messages]
+            topic, transcript = self.topic, self.transcript
+            started = transcript.stem[:15] if transcript else datetime.now().strftime("%Y%m%d-%H%M%S")
+        names = {m["speaker"] for m in msgs if m["role"] == "ai"}
+        people = people_for(self.cfg, None if not names else names) or people_for(self.cfg)
+        when = f"{started[:4]}-{started[4:6]}-{started[6:8]} {started[9:11]}:{started[11:13]}"
+        html = render_export(self.cfg, topic, msgs, people, when)   # 上網／深度思考標在每則發言上
+        name = export_name(topic, started[:13])
+        if transcript is not None:
+            try:
+                transcript.with_suffix(".html").write_text(html, "utf-8")
+            except OSError:
+                pass
+        return name, html
+
     # ---- 狀態 ----
     def snapshot(self, since):
         with self.lock:
@@ -1059,6 +1077,168 @@ class Room:
                 "messages": [m for m in self.messages if m["id"] > since],
                 "transcript": str(self.transcript.relative_to(HERE)) if self.transcript else "",
             }
+
+
+
+# --------------------------------------------------------------------------- #
+# 匯出分享頁（獨立 HTML，不含任何程式碼，可直接寄送或上傳）
+# --------------------------------------------------------------------------- #
+PROJECT_URL = "https://github.com/lcat2000/ai-roundtable"
+
+EXPORT_PAGE = r"""<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<meta name="generator" content="AI Roundtable">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#f5f3ee;--panel:#fffdf9;--ink:#1d1c1a;--muted:#77736b;--line:#e3ded3;--mod:#2b2a27;--modink:#fbfaf7}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--panel:#1d1c1a;--ink:#ecebe6;--muted:#9a968c;--line:#2f2d29;--mod:#e9e6de;--modink:#1b1a18}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.75 -apple-system,BlinkMacSystemFont,"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif}
+a{color:inherit}
+.top{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+.brand{font-weight:700;font-size:17px;letter-spacing:.02em}
+.when{margin-left:auto;font-size:13px;color:var(--muted)}
+.wrap{max-width:820px;margin:0 auto;padding:0 20px}
+.intro{padding:28px 0 8px}
+h1{font-size:22px;line-height:1.45;margin:0 0 14px}
+.people{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.chip{display:flex;align-items:center;gap:7px;padding:4px 11px;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-size:13px}
+.chip .dot{width:9px;height:9px;border-radius:50%;background:var(--c)}
+.chip .sub{color:var(--muted)}
+.modes{font-size:13px;color:var(--muted)}
+.log{padding:18px 0 8px}
+.msg{display:flex;gap:10px;margin:0 0 16px;align-items:flex-start}
+.av{flex:none;width:34px;height:34px;border-radius:50%;background:var(--c);color:#fff;display:grid;place-items:center;font-weight:700;font-size:14px}
+.bub{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--c);border-radius:12px;padding:9px 14px;min-width:0;overflow-wrap:anywhere}
+.meta{font-size:12px;color:var(--muted);margin-bottom:2px}
+.meta b{color:var(--ink);font-size:13px;margin-right:6px}
+.tag{display:inline-block;margin-left:6px;padding:0 7px;border:1px solid var(--line);border-radius:99px;font-size:11px}
+.mod{justify-content:flex-end}
+.mod .bub{background:var(--mod);color:var(--modink);border:none}
+.mod .meta,.mod .meta b{color:inherit;opacity:.75}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em;background:#8881;padding:0 4px;border-radius:4px}
+.foot{border-top:1px solid var(--line);margin-top:12px;padding:16px 0 32px;font-size:12.5px;color:var(--muted)}
+@media (max-width:640px){.top,.wrap{padding-left:12px;padding-right:12px}.av{width:28px;height:28px;font-size:12px}}
+</style></head><body>
+<div class="top"><div class="brand">AI 圓桌</div><div class="when">__WHEN__</div></div>
+<div class="wrap">
+<section class="intro"><h1>__TOPIC__</h1><div class="people">__PEOPLE__</div><div class="modes">__MODES__</div></section>
+<main class="log">__MESSAGES__</main>
+<div class="foot">以 <a href="__PROJECT__" rel="noopener noreferrer">AI 圓桌</a> 匯出 · 對話內容由 AI 生成，可能有錯誤或過時的資訊，引用前請自行查證。</div>
+</div></body></html>"""
+
+URL_RE = re.compile(r"https?://[^\s<>\"'）」』】，。；、]+")
+
+
+def esc_html(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
+def fmt_html(text):
+    """跳脫後只做少量格式：粗體、行內程式碼、網址連結、換行。AI 的輸出一律當純文字。"""
+    h = esc_html(text)
+    h = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", h)
+    h = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", h)
+    h = URL_RE.sub(lambda m: f'<a href="{m.group(0)}" rel="noopener noreferrer nofollow">{m.group(0)}</a>', h)
+    return h.replace("\n", "<br>")
+
+
+def render_export(cfg, topic, messages, people, when, web=None, deep=None):
+    """people：[{name, color, label}]；messages 只取 ai / mod。"""
+    colors = {p["name"]: p["color"] for p in people}
+    chips = "".join(
+        f'<div class="chip" style="--c:{esc_html(p["color"])}"><span class="dot"></span>'
+        f'<b>{esc_html(p["name"])}</b>' + (f'<span class="sub">{esc_html(p["label"])}</span>' if p.get("label") else "")
+        + "</div>" for p in people)
+    modes = []
+    if web is not None:
+        modes.append("上網查資料：" + ("開" if web else "關"))
+    if deep is not None:
+        modes.append("深度思考：" + ("開" if deep else "關"))
+    items = []
+    for m in messages:
+        if m.get("role") not in ("ai", "mod"):
+            continue
+        name = cfg["moderator_name"] if m["role"] == "mod" else m["speaker"]
+        tags = ""
+        if m.get("web"):
+            tags += f'<span class="tag">上網 {int(m["web"])} 次</span>'
+        if m.get("deep"):
+            tags += '<span class="tag">深度思考</span>'
+        meta = f'<div class="meta"><b>{esc_html(name)}</b>{esc_html(m.get("ts", ""))}{tags}</div>'
+        bub = f'<div class="bub">{meta}<div>{fmt_html(m.get("text", ""))}</div></div>'
+        if m["role"] == "mod":
+            items.append(f'<div class="msg mod" style="--c:#555">{bub}</div>')
+        else:
+            c = colors.get(name, "#888888")
+            av = f'<div class="av">{esc_html(name[:1] or "?")}</div>'
+            items.append(f'<div class="msg" style="--c:{esc_html(c)}">{av}{bub}</div>')
+    title = f"{topic} · AI 圓桌" if topic else "AI 圓桌"
+    out = EXPORT_PAGE
+    for k, v in (("__TITLE__", esc_html(title)), ("__WHEN__", esc_html(when)), ("__TOPIC__", esc_html(topic or "（未命名話題）")),
+                 ("__PEOPLE__", chips), ("__MODES__", esc_html(" · ".join(modes))),
+                 ("__MESSAGES__", "\n".join(items) or '<p class="modes">（這場還沒有發言）</p>'),
+                 ("__PROJECT__", PROJECT_URL)):
+        out = out.replace(k, v)
+    return out
+
+
+def export_name(topic, stamp):
+    slug = re.sub(r'[\\/:*?"<>|\s]+', "_", topic or "")[:30].strip("_") or "topic"
+    return f"AI圓桌_{stamp}_{slug}.html"
+
+
+def people_for(cfg, names=None):
+    out = []
+    for p in cfg["participants"]:
+        if (names is None and p["enabled"]) or (names is not None and p["name"] in names):
+            label = "" if p["backend"] == "mock" else (p["api_model"] if p["backend"] == "api" else p["model"])
+            out.append({"name": p["name"], "color": p["color"], "label": label})
+    return out
+
+
+MD_HEAD_RE = re.compile(r"^\*\*(.+?)\*\*（(\d{1,2}:\d{2}:\d{2})(?:・上網 (\d+) 次)?）\s*$")
+
+
+def export_markdown_file(cfg, path):
+    """把 transcripts/ 裡的 .md 逐字稿轉成分享頁，存在同一個資料夾。"""
+    src = Path(path)
+    lines = src.read_text("utf-8").splitlines()
+    topic, msgs, cur = "", [], None
+    for line in lines:
+        if not topic and line.startswith("# 主題："):
+            topic = line[len("# 主題："):].strip()
+            continue
+        m = MD_HEAD_RE.match(line)
+        if m:
+            name = m.group(1)
+            cur = {"role": "mod" if name == cfg["moderator_name"] else "ai", "speaker": name,
+                   "ts": m.group(2), "web": int(m.group(3) or 0), "text": ""}
+            msgs.append(cur)
+            continue
+        if line.startswith("> _"):          # 系統訊息不放進分享頁
+            cur = None
+            continue
+        if cur is not None:
+            cur["text"] += line + "\n"
+    for m in msgs:
+        m["text"] = m["text"].strip()
+    msgs = [m for m in msgs if m["text"]]
+    stamp_m = re.match(r"(\d{8})-(\d{6})", src.stem)
+    when = (f"{stamp_m.group(1)[:4]}-{stamp_m.group(1)[4:6]}-{stamp_m.group(1)[6:]} "
+            f"{stamp_m.group(2)[:2]}:{stamp_m.group(2)[2:4]}") if stamp_m else ""
+    names = [m["speaker"] for m in msgs if m["role"] == "ai"]
+    people = people_for(cfg, set(names))
+    known = {p["name"] for p in people}
+    for n in dict.fromkeys(names):
+        if n not in known:
+            people.append({"name": n, "color": "#888888", "label": ""})
+    out = src.with_suffix(".html")
+    out.write_text(render_export(cfg, topic, msgs, people, when), "utf-8")
+    return out, len(msgs)
 
 
 # --------------------------------------------------------------------------- #
@@ -1147,7 +1327,7 @@ button:disabled{opacity:.4;cursor:default}
   <label>輪數 <input type="number" id="roundsIn" min="1" max="8" value="3"></label>
   <button id="startBtn" class="primary">開始新話題</button></div>
  <div class="row"><input type="text" id="sayIn" maxlength="1000" placeholder="以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）">
-  <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button></div>
+  <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button><button id="exportBtn" title="把這場對談存成一個獨立的 HTML 檔，可直接寄給別人或上傳">匯出分享頁</button></div>
 </footer>
 <div id="toast"></div>
 <script>
@@ -1199,7 +1379,7 @@ function render(s){
   if(s.current){typing.hidden=false;typing.innerHTML=`${esc(s.current)} 思考中<i></i><i></i><i></i>`}else typing.hidden=true;
   if(near||first)log.scrollTop=log.scrollHeight;
   const run=s.status==='running'||s.status==='stopping';
-  $('#startBtn').disabled=run;$('#moreBtn').disabled=run||!s.topic;$('#stopBtn').disabled=!run;$('#sayBtn').disabled=!s.topic;
+  $('#startBtn').disabled=run;$('#moreBtn').disabled=run||!s.topic;$('#stopBtn').disabled=!run;$('#sayBtn').disabled=!s.topic;$('#exportBtn').disabled=!s.topic;
   const ri=$('#roundsIn');ri.max=s.max_rounds;if(first)ri.value=s.default_rounds;
   first=false;
 }
@@ -1214,6 +1394,8 @@ $('#moreBtn').onclick=()=>api('/api/more',{rounds:1});
 $('#webIn').onchange=e=>{$('#webTg').classList.toggle('on',e.target.checked);api('/api/options',{web:e.target.checked})};
 $('#deepIn').onchange=e=>{$('#deepTg').classList.toggle('on',e.target.checked);api('/api/options',{deep:e.target.checked})};
 $('#stopBtn').onclick=()=>api('/api/stop');
+$('#exportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export';document.body.appendChild(a);a.click();a.remove();
+  toast('分享頁已下載；transcripts 資料夾裡也另存了一份')};
 async function say(){const t=$('#sayIn').value.trim();if(!t)return;const j=await api('/api/say',{text:t});if(j&&!j.error)$('#sayIn').value=''}
 $('#sayBtn').onclick=say;
 $('#sayIn').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229){e.preventDefault();say()}});
@@ -1260,6 +1442,22 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             return self._send(200, self.server.room.snapshot(since))
+        if u.path == "/api/export":
+            room = self.server.room
+            if not room.topic:
+                return self._send(400, {"error": "還沒有對談可以匯出"})
+            name, html = room.export_html()
+            data = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition",
+                             f"attachment; filename=\"ai-roundtable.html\"; filename*=UTF-8''{quote(name)}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return None
         if u.path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -1404,6 +1602,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="檢查環境（不花 token）")
     ap.add_argument("--live", action="store_true", help="搭配 --check：每位實際送一句測試")
     ap.add_argument("--usage", action="store_true", help="顯示今日用量")
+    ap.add_argument("--export", metavar="MD", nargs="+", help="把 transcripts 裡的 .md 逐字稿轉成分享頁（.html）")
     ap.add_argument("--topic", help="啟動後直接開始這個話題")
     ap.add_argument("--rounds", type=int, help="輪數（一輪 = 每位各講一次）")
     ap.add_argument("--web", action="store_true", help="一開始就開啟「上網查資料」")
@@ -1420,6 +1619,14 @@ def main():
         for p in cfg["participants"]:
             p["backend"] = "mock"
     usage = UsageStore(USAGE_FILE)
+    if args.export:
+        for f in args.export:
+            try:
+                out, n = export_markdown_file(cfg, f)
+                print(f"已匯出：{out}（{n} 則發言）")
+            except OSError as e:
+                print(f"無法匯出 {f}：{e}")
+        return None
     if args.usage:
         return show_usage(cfg, usage)
     if args.check:

@@ -80,14 +80,14 @@ DEFAULT_CONFIG = {
 
 PROVIDER_DEFAULTS = {
     "claude": {"command": "claude", "api_model": "claude-sonnet-5-5", "api_key_env": "ANTHROPIC_API_KEY",
-               "install": "npm install -g @anthropic-ai/claude-code，然後執行 claude 登入"},
+               "install": "執行 install.cmd（Windows）或 install.sh（macOS/Linux）會自動安裝。手動：Windows 用 irm https://claude.ai/install.ps1 | iex；macOS/Linux 用 curl -fsSL https://claude.ai/install.sh | bash，然後執行 claude auth login 登入"},
     "gemini": {"command": "gemini", "api_model": "gemini-3.5-flash", "api_key_env": "GEMINI_API_KEY",
-               "install": "npm install -g @google/gemini-cli，然後執行 gemini 選 Login with Google"},
+               "install": "Gemini CLI 已不支援個人帳號，請把 provider 改成 antigravity"},
     "openai": {"command": "codex", "api_model": "gpt-5.4-mini", "api_key_env": "OPENAI_API_KEY",
-               "install": "npm install -g @openai/codex，然後執行 codex 選 Sign in with ChatGPT"},
+               "install": "執行 install.cmd（Windows）或 install.sh（macOS/Linux）會自動安裝。手動：Windows 用 irm https://chatgpt.com/codex/install.ps1 | iex；macOS/Linux 用 curl -fsSL https://chatgpt.com/codex/install.sh | sh，然後執行 codex login 登入"},
     # Google 個人帳號（含 Google AI Pro）改用 Antigravity CLI，走 Antigravity 方案額度
     "antigravity": {"command": "agy", "api_model": "", "api_key_env": "",
-                    "install": "Windows：irm https://antigravity.google/cli/install.ps1 | iex；macOS/Linux：curl -fsSL https://antigravity.google/cli/install.sh | bash，然後執行 agy 登入"},
+                    "install": "執行 install.cmd（Windows）或 install.sh（macOS/Linux）會自動安裝。手動：Windows 用 irm https://antigravity.google/cli/install.ps1 | iex；macOS/Linux 用 curl -fsSL https://antigravity.google/cli/install.sh | bash，然後執行 agy 登入（登入後輸入 /quit 離開）"},
 }
 
 # Gemini CLI 精簡模式下排除的內建工具（避免模型自己去搜尋/讀檔，多耗請求次數）
@@ -342,17 +342,48 @@ def clean_reply(text, name):
 # 後端：CLI
 # --------------------------------------------------------------------------- #
 # 安裝程式沒把資料夾加進 PATH 時，到這些常見位置找
+_HOME = os.path.expanduser("~")
 FALLBACK_EXE = {
+    "claude": [os.path.join(_HOME, ".local", "bin", "claude.exe"),
+               os.path.join(_HOME, ".local", "bin", "claude"),
+               os.path.join(_HOME, ".claude", "local", "claude")],
+    "codex": [os.path.join(_HOME, ".local", "bin", "codex.exe"),
+              os.path.join(_HOME, ".local", "bin", "codex")],
     "agy": [os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe"),
             r"C:\Program Files\Google\antigravity-cli\agy.exe",
-            os.path.expanduser("~/.local/bin/agy")],
+            os.path.join(_HOME, ".local", "bin", "agy")],
 }
+
+
+def windows_registry_path():
+    """Windows：安裝程式剛改過 PATH、但這個視窗還是舊的 PATH 時，直接讀登錄檔裡的 PATH。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    dirs = []
+    for root, sub in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                      (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+        try:
+            with winreg.OpenKey(root, sub) as k:
+                v, _ = winreg.QueryValueEx(k, "Path")
+            dirs += [os.path.expandvars(d.strip()) for d in str(v).split(";") if d.strip()]
+        except OSError:
+            pass
+    return os.pathsep.join(dirs)
 
 
 def resolve_exe(cmd):
     exe = shutil.which(cmd)
     if exe:
         return exe
+    reg = windows_registry_path()
+    if reg:
+        exe = shutil.which(cmd, path=reg)
+        if exe:
+            return exe
     for c in FALLBACK_EXE.get(cmd, []):
         if c and os.path.isfile(c):
             return c
@@ -1612,6 +1643,28 @@ def show_usage(cfg, usage):
               f"≈{u['tokens']:,}/{p['daily_max_tokens'] or '∞'} tokens")
 
 
+def set_enabled(path, name, on):
+    """讓某一位加入或退出圓桌：只改 config.json 裡那一位的 enabled，其他設定不動。"""
+    p = Path(path)
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text("utf-8"))
+        except json.JSONDecodeError as e:
+            sys.exit(f"config.json 格式錯誤（第 {e.lineno} 行）：{e.msg}")
+    else:
+        raw = json.loads(json.dumps(DEFAULT_CONFIG))
+    parts = raw.get("participants") or []
+    hit = [q for q in parts if str(q.get("name", "")).casefold() == name.casefold()]
+    if not hit:
+        names = "、".join(str(q.get("name", "")) for q in parts)
+        sys.exit(f"找不到「{name}」。目前的成員：{names}")
+    for q in hit:
+        q["enabled"] = on
+    p.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    state = "加入" if on else "退出"
+    print(f"已讓「{hit[0].get('name')}」{state}圓桌（config.json 的 enabled = {'true' if on else 'false'}）")
+
+
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
@@ -1635,10 +1688,20 @@ def main():
     ap.add_argument("--no-limits", action="store_true", help="一開始就開啟「不設上限」（各平台額度仍有效）")
     ap.add_argument("--port", type=int, help="網頁埠號")
     ap.add_argument("--no-browser", action="store_true", help="不要自動開瀏覽器")
+    ap.add_argument("--enable", metavar="NAME", help="讓某一位重新參加圓桌（例如 --enable Claude）")
+    ap.add_argument("--disable", metavar="NAME", help="讓某一位不參加圓桌（例如 --disable Gemini）")
+    ap.add_argument("--list-clis", action="store_true", help=argparse.SUPPRESS)  # 給安裝程式用
     args = ap.parse_args()
 
+    if args.enable or args.disable:
+        return set_enabled(args.config, args.enable or args.disable, bool(args.enable))
     load_dotenv(HERE / ".env")
     cfg = load_config(args.config)
+    if args.list_clis:
+        for p in cfg["participants"]:
+            if p["enabled"] and p["backend"] == "cli":
+                print(f"{p['command']}|{p['provider']}|{p['name']}")
+        return None
     if args.port:
         cfg["port"] = args.port
     if args.demo:

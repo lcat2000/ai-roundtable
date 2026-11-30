@@ -37,51 +37,76 @@ roundtable.py（本機）── 輪流呼叫 ──▶  claude（Claude Code）
 
 ## 安裝與設定
 
-需要：Python 3.9 以上、Node.js 20 以上（安裝 Claude Code / Codex 用），以及三家的帳號。
+需要：Windows 10/11、macOS 或 Linux，Python 3.9 以上，以及三家的帳號。少一家也可以，安裝時選擇讓它不參加就好。
 
-**1. 下載**
+### 一鍵安裝（建議）
+
+**1. 下載**：在 GitHub 頁面按 **Code → Download ZIP**，解壓縮到固定的位置（例如「文件」）。或用 git：
 
 ```bash
 git clone https://github.com/lcat2000/ai-roundtable.git
-cd ai-roundtable
 ```
 
-**2. 安裝三個 CLI**
+**2. 執行安裝程式**
+
+| 平台 | 做法 |
+|---|---|
+| Windows | 雙擊 `install.cmd` |
+| macOS / Linux | 在終端機進到資料夾，執行 `bash install.sh` |
+
+安裝程式每一步都會先問你，不需要系統管理員權限：
+
+| 步驟 | 做什麼 |
+|---|---|
+| 1. Python | 檢查 Python 3.9 以上；Windows 沒有的話可以用 winget 安裝 |
+| 2. AI 工具 | 缺什麼裝什麼：Claude Code、Codex CLI、Antigravity CLI，只從三家官方網址下載。沒有某家帳號時，可以選擇讓它不參加 |
+| 3. 登入 | 依序登入三家帳號，已經登入的會跳過 |
+| 4. 檢查 | 執行 `--check`，可以選擇讓每家實際回一句（各花 1 次） |
+| 5. 捷徑 | Windows 在桌面建立「AI 圓桌」；macOS 建立「AI 圓桌.command」 |
+
+### 手動安裝
+
+**1. 安裝三個 CLI**（都是官方安裝程式，不需要 Node.js）
 
 Windows（PowerShell）：
 
 ```powershell
-npm install -g @anthropic-ai/claude-code
-npm install -g @openai/codex
+irm https://claude.ai/install.ps1 | iex
+irm https://chatgpt.com/codex/install.ps1 | iex
 irm https://antigravity.google/cli/install.ps1 | iex
 ```
 
 macOS / Linux：
 
 ```bash
-npm install -g @anthropic-ai/claude-code @openai/codex
+curl -fsSL https://claude.ai/install.sh | bash
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 curl -fsSL https://antigravity.google/cli/install.sh | bash
 ```
 
-> **npm 12 以上**會擋掉 Claude Code 的安裝後步驟，`claude` 會無法執行。補跑一次：
-> Windows：`node "$(npm root -g)\@anthropic-ai\claude-code\install.cjs"`
-> macOS / Linux：`node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"`
+> 之前用 npm 裝的（`@anthropic-ai/claude-code`、`@openai/codex`）可以繼續用。**npm 12 以上**會擋掉 Claude Code 的安裝後步驟，遇到 `claude` 無法執行時，改用上面的官方安裝程式即可。
 >
-> **Windows 找不到 `agy`**：安裝程式把它放在 `%LOCALAPPDATA%\agy\bin`，但不一定會加進 PATH。執行：
+> **Windows 找不到 `agy` 或 `claude`**：官方安裝程式把它們放在 `%LOCALAPPDATA%\agy\bin` 和 `%USERPROFILE%\.local\bin`，但不一定會加進 PATH。`install.cmd` 會問你要不要加；手動加的話：
 > ```powershell
 > $bin = "$env:LOCALAPPDATA\agy\bin"
 > [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path","User") + ";$bin", "User")
 > $env:Path += ";$bin"
 > ```
-> （就算沒加，`roundtable.py` 也會自己到這個位置找。）
+> （就算沒加，`roundtable.py` 也會自己到這些位置找。）
 
-**3. 各登入一次**（在終端機分別執行，照畫面登入後離開）
+**2. 各登入一次**
 
 | 指令 | 登入方式 |
 |---|---|
-| `claude` | Claude 帳號（之後過期時用 `claude auth login`） |
-| `codex` | 選 **Sign in with ChatGPT** |
-| `agy` | Google 帳號 |
+| `claude auth login` | Claude 帳號（開瀏覽器授權） |
+| `codex login` | 選 **Sign in with ChatGPT** |
+| `agy` | 選 **Google OAuth**，登入後輸入 `/quit` 離開 |
+
+**3. 少一家帳號**：讓它不參加圓桌（之後用 `--enable` 加回來）
+
+```bash
+python roundtable.py --disable Gemini
+```
 
 **4. 確認 Gemini 的模型名稱**
 
@@ -106,7 +131,7 @@ python roundtable.py --check --live   # 每家實際送一句測試（各花 1 �
 
 | 平台 | 啟動方式 |
 |---|---|
-| Windows | 雙擊 `start.cmd`（可在右鍵 →「傳送到」→「桌面（建立捷徑）」） |
+| Windows | 雙擊桌面的「AI 圓桌」或資料夾裡的 `start.cmd` |
 | macOS / Linux | `./start.sh` |
 | 任何平台 | `python roundtable.py` |
 
@@ -121,6 +146,7 @@ python roundtable.py --no-limits            # 一開始就開啟「不設上限�
 python roundtable.py --topic "AI 會取代資安稽核員嗎？" --rounds 3
 python roundtable.py --usage                # 顯示今天各家用量
 python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成分享頁
+python roundtable.py --disable Gemini       # 讓某一位不參加（--enable 加回來）
 ```
 
 | 按鈕 | 作用 |
@@ -243,6 +269,8 @@ python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成
 
 | 症狀 | 處理 |
 |---|---|
+| 雙擊 `install.cmd` 跳出安全性警告（「Windows 已保護您的電腦」或「無法驗證發行者」） | 從網路下載的檔案都會這樣。按「其他資訊 → 仍要執行」或「執行」；或解壓縮前先在 zip 檔按右鍵 →「內容」→ 勾「解除封鎖」 |
+| 找不到 `claude`／`codex`／`agy` | 關掉視窗重開，再執行一次 `install.cmd`（或 `bash install.sh`） |
 | Claude：login reached its time limit | `claude auth login` |
 | ChatGPT：model is not supported with a ChatGPT account | 舊模型已退役，把 `model` 改成 `gpt-6.1-sol` 或 `gpt-6-luna` |
 | Gemini：unknown model | `agy models` 查正確名稱 |
@@ -277,14 +305,22 @@ python roundtable.py --export transcripts/某場.md   # 把舊的逐字稿轉成
 
 Quick start:
 
+1. Download: **Code → Download ZIP** on GitHub (or `git clone https://github.com/lcat2000/ai-roundtable.git`) and unzip it somewhere permanent.
+2. Run the installer — **Windows**: double-click `install.cmd`; **macOS / Linux**: `bash install.sh`. It checks Python, installs any missing CLI from the vendors' official install scripts, walks you through signing in, runs `--check`, and creates a desktop shortcut. It asks before every step and needs no admin rights.
+3. Start it: double-click the shortcut / `start.cmd`, or `./start.sh` (opens http://127.0.0.1:8765). Try `--demo` first to see the UI without spending any quota.
+
+Manual install:
+
 ```bash
-git clone https://github.com/lcat2000/ai-roundtable.git && cd ai-roundtable
-npm install -g @anthropic-ai/claude-code @openai/codex
-# Antigravity CLI: see https://antigravity.google/docs/cli
-claude; codex; agy          # sign in once each
+curl -fsSL https://claude.ai/install.sh | bash                 # Windows: irm https://claude.ai/install.ps1 | iex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh           # Windows: irm https://chatgpt.com/codex/install.ps1 | iex
+curl -fsSL https://antigravity.google/cli/install.sh | bash    # Windows: irm https://antigravity.google/cli/install.ps1 | iex
+claude auth login; codex login; agy      # sign in once each (in agy, type /quit when done)
 python roundtable.py --check --live
-python roundtable.py        # opens http://127.0.0.1:8765
+python roundtable.py
 ```
+
+Missing one of the three accounts? `python roundtable.py --disable Gemini` (and `--enable` to bring it back).
 
 The UI and prompts are in Traditional Chinese by default; set `"language"` in `config.json` (e.g. `"English"`) to change the discussion language.
 

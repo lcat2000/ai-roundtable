@@ -114,7 +114,9 @@ python roundtable.py --disable Gemini
 agy models
 ```
 
-預設用 `gemini-3.8-flash-medium`。若清單裡沒有，挑一個 Flash 模型填到 `config.json` 裡 Gemini 的 `model`。
+預設用 `gemini-4-hydrogen-medium`（深度思考時用 `gemini-4-hydrogen-high`）。若清單裡沒有，挑一個填到 `config.json` 裡 Gemini 的 `model` 和 `deep_model`。`--check` 也會自動比對這份清單。
+
+> Google 已在 2026/11/30 下架 Gemini 3.8 Flash。之前的設定若還是 `gemini-3.8-flash-*`，Gemini 會回「invalid model selection」，照上面改掉即可。
 
 **5. 檢查環境**
 
@@ -179,7 +181,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 | | Claude | Gemini（agy） | ChatGPT |
 |---|---|---|---|
 | 上網查資料 | 開放網路搜尋與讀取網頁工具（WebSearch、WebFetch） | 允許使用 Antigravity 內建的搜尋 | Codex 即時網路搜尋（`web_search=live`） |
-| 深度思考 | 思考強度 high | 改用 `gemini-3.8-flash-high` | 思考強度 high |
+| 深度思考 | 思考強度 high | 改用 `gemini-4-hydrogen-high` | 思考強度 high |
 
 - 開啟上網時，提示會附上今天日期，並要求引用時在句末註明來源；回覆標頭會顯示「上網 N 次」。
 - 開啟任一個開關時，單次逾時延長到 480 秒、每場 token 上限放大 2.5 倍；**每日上限不變**。
@@ -207,7 +209,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 | 精簡提示 | Claude Code 和 Codex 原本是寫程式用的 agent，內建很長的系統提示、工具和附加說明。程式會換成一段簡短的對談指示，並關掉用不到的工具與功能（Claude 關閉全部工具；Codex 關閉 apps、plugins、瀏覽器、電腦操作、圖片生成等，不載入使用者的 `config.toml`，並以唯讀沙箱執行）。Antigravity 沒有替換系統提示的方式，固定開銷會比較大。 |
 | 只送最近幾則 | 每次只送「主題 + 最近 6 則對話」，越聊不會越貴。 |
 | 限制回覆長度 | 每則 300 字以內；轉給下一位時，過長的部分會截掉。 |
-| 省力模型 | Claude `sonnet` + 低思考強度；Gemini Flash；ChatGPT `gpt-6.1-sol` + 低思考強度。 |
+| 省力模型 | Claude `sonnet` + 低思考強度；Gemini 4 Hydrogen；ChatGPT `gpt-6.1-sol` + 低思考強度。 |
 | 每日上限 | 每位各有「每日呼叫次數」和「每日 token」上限，記在 `usage.json`，過午夜歸零。預設每家 30 次，大約一天 10 場。 |
 | 每場上限 | 同一個話題最多 8 輪、三家合計約 12 萬 token。 |
 | 連錯保護 | 同一位連續出錯 2 次（例如額度用完），本場自動暫停它。 |
@@ -256,7 +258,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 | `lean` | `true`（預設）= 精簡提示與關閉工具；某個 CLI 版本不支援時改 `false` |
 | `extra_args` | 額外傳給 CLI 的參數。Gemini 預設 `["--sandbox"]`；若電腦不支援改成 `[]` |
 
-> 模型名稱以 2026 年 11 月為準；各家會汰換舊模型，遇到「model is not supported」或「unknown model」時更新 `model` 即可。
+> 模型名稱以 2026 年 12 月為準；各家會汰換舊模型，遇到「model is not supported」或「unknown model」時更新 `model` 即可。
 
 ### 其他後端
 
@@ -273,7 +275,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 | 找不到 `claude`／`codex`／`agy` | 關掉視窗重開，再執行一次 `install.cmd`（或 `bash install.sh`） |
 | Claude：login reached its time limit | `claude auth login` |
 | ChatGPT：model is not supported with a ChatGPT account | 舊模型已退役，把 `model` 改成 `gpt-6.1-sol` 或 `gpt-6-luna` |
-| Gemini：unknown model | `agy models` 查正確名稱 |
+| Gemini：unknown model／invalid model selection | 模型被下架或名稱不對：`agy models` 查正確名稱，改 `config.json` 裡 Gemini 的 `model` 和 `deep_model` |
 | Gemini：回覆是空的／沒有輸出 | `agy update` 更新；原始輸出會存在 `.runtime/raw_gemini.txt` 方便排查 |
 | `--check` 說找不到參數 | 更新 CLI，或把那位的 `lean` 改成 `false` |
 | 埠號被占用 | `python roundtable.py --port 8766` |

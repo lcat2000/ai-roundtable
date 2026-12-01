@@ -35,8 +35,8 @@
       "provider": "antigravity",
       "backend": "cli",
       "enabled": true,
-      "model": "gemini-3.8-flash-medium",
-      "deep_model": "gemini-3.8-flash-high",
+      "model": "gemini-4-hydrogen-medium",
+      "deep_model": "gemini-4-hydrogen-high",
       "extra_args": [
         "--sandbox"
       ],

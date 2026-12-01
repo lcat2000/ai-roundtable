@@ -70,7 +70,7 @@ DEFAULT_CONFIG = {
          "model": "sonnet", "effort": "low", "deep_effort": "high",
          "daily_max_calls": 30, "daily_max_tokens": 150000, "color": "#D97757", "persona": ""},
         {"name": "Gemini", "provider": "antigravity", "backend": "cli", "enabled": True,
-         "model": "gemini-3.8-flash-medium", "deep_model": "gemini-3.8-flash-high", "extra_args": ["--sandbox"],
+         "model": "gemini-4-hydrogen-medium", "deep_model": "gemini-4-hydrogen-high", "extra_args": ["--sandbox"],
          "daily_max_calls": 30, "daily_max_tokens": 300000, "color": "#4C8DF6", "persona": ""},
         {"name": "ChatGPT", "provider": "openai", "backend": "cli", "enabled": True,
          "model": "gpt-6.1-sol", "effort": "low", "deep_effort": "high",
@@ -144,7 +144,13 @@ def mask(s):
     return f"{s[:4]}…{s[-2:]}（長度 {len(s)}）" if len(s) > 8 else f"（長度 {len(s)}）"
 
 
+GEMINI_MODEL_HINT = ("Gemini 的模型被 Google 下架或名稱不對：在終端機執行 `agy models` 查目前可用的名稱，"
+                     "改 config.json 裡 Gemini 的 \"model\" 和 \"deep_model\""
+                     "（2026/12 起建議 gemini-4-hydrogen-medium 和 gemini-4-hydrogen-high）")
+
 ERROR_HINTS = [
+    ("not recognized as a known model", GEMINI_MODEL_HINT),
+    ("invalid model selection", GEMINI_MODEL_HINT),
     ("auth login", "在終端機執行 `claude auth login` 重新登入，再重試"),
     ("Failed to authenticate", "在終端機執行 `claude auth login` 重新登入，再重試"),
     ("not supported when using Codex with a ChatGPT account",
@@ -159,10 +165,10 @@ ERROR_HINTS = [
     ("usage limit", "訂閱額度暫時用完，等重置後再試"),
     ("agy 沒有輸出任何內容", "先執行 `agy update` 更新再試；還是不行就把 .runtime\\raw_gemini.txt 的內容貼出來排查"),
     ("回覆是空的；agy", "把 .runtime\\raw_gemini.txt 的內容貼出來，就能對照 agy 實際的輸出格式修正"),
-    ("WAITING", "agy 停在等待使用者輸入或工具授權；通常是模型想用工具，再試一次或換 gemini-3.8-flash-low"),
-    ("unknown model", "模型名稱不對：在終端機執行 `agy models` 查可用名稱，填到 config.json 的 \"model\""),
+    ("WAITING", "agy 停在等待使用者輸入或工具授權；通常是模型想用工具，再試一次或換 gemini-4-hydrogen-low"),
+    ("unknown model", GEMINI_MODEL_HINT),
     ("authentication required", "先在終端機執行一次 `agy` 完成登入，再重試"),
-    ("quota", "Antigravity／Gemini 額度用完；等 5 小時或每週額度重置，或改用較省的 Flash 模型"),
+    ("quota", "Antigravity／Gemini 額度用完；等 5 小時或每週額度重置，或改用較省的 Hydrogen 模型"),
     ("sandbox", "若是 Gemini（agy）出錯：這台電腦可能不支援 --sandbox，把 config.json 裡 Gemini 的 extra_args 改成 []"),
 ]
 
@@ -1551,6 +1557,38 @@ class Handler(BaseHTTPRequestHandler):
 # --------------------------------------------------------------------------- #
 # --check / --usage
 # --------------------------------------------------------------------------- #
+SLUG_RE = re.compile(r"(?<![\w.-])((?:gemini|claude|gpt)[a-z0-9]*(?:[-.][a-z0-9]+)+)(?![\w.-])", re.I)
+
+
+def check_agy_models(p, exe):
+    """用 agy models（不花額度）確認 config.json 裡的模型還在清單上；Google 會不定期下架模型。"""
+    want = [m for m in dict.fromkeys([p.get("model", ""), p.get("deep_model", "")]) if m]
+    if not want:
+        return True
+    try:
+        r = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=60, cwd=str(SANDBOX),
+                           encoding="utf-8", errors="replace")
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+    except Exception as e:
+        print(f"  ! 無法取得模型清單：{e}")
+        return True
+    slugs = list(dict.fromkeys(m.group(1) for m in SLUG_RE.finditer(out)))
+    if not slugs:
+        print(f"  ! 無法取得模型清單（可能還沒登入）：{oneline(out, 120) or '沒有輸出'}")
+        return True
+    lower = {s.lower() for s in slugs}
+    missing = [m for m in want if m.lower() not in lower]
+    if not missing:
+        print(f"  ✓ 模型在清單上：{'、'.join(want)}")
+        return True
+    for m in missing:
+        print(f"  ✗ 模型「{m}」不在 agy models 的清單裡（可能已被 Google 下架）")
+    gem = [s for s in slugs if s.lower().startswith("gemini")]
+    print(f"    目前可用：{', '.join((gem or slugs)[:12])}")
+    print("    → 改 config.json 裡 Gemini 的 \"model\" 和 \"deep_model\"，再執行一次檢查")
+    return False
+
+
 def check(cfg, usage, live=False):
     print("== AI 圓桌 環境檢查 ==\n")
     prepare_sandbox()
@@ -1593,6 +1631,8 @@ def check(cfg, usage, live=False):
                     print(f"  ✓ 需要的參數都支援（{len(flags)} 個）")
             except Exception as e:
                 print(f"  ! 無法讀取說明：{e}")
+            if p["provider"] == "antigravity":
+                all_ok &= check_agy_models(p, exe)
         elif p["backend"] == "api":
             key = os.environ.get(p["api_key_env"], "")
             ok = bool(key)

@@ -116,7 +116,7 @@ agy models
 
 預設用 `gemini-4-hydrogen-medium`（深度思考時用 `gemini-4-hydrogen-high`）。若清單裡沒有，挑一個填到 `config.json` 裡 Gemini 的 `model` 和 `deep_model`。`--check` 也會自動比對這份清單。
 
-> Google 已在 2026/11/30 下架 Gemini 3.8 Flash。之前的設定若還是 `gemini-3.8-flash-*`，Gemini 會回「invalid model selection」，照上面改掉即可。
+> Google 已在 2026/11/30 下架 Gemini 3.8 Flash。之前的設定若還是 `gemini-3.8-flash-*`，新版程式啟動時會自動換掉（見下方「模型自動檢查」）。
 
 **5. 檢查環境**
 
@@ -162,6 +162,21 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 | 匯出分享頁 | 把這場對談存成一個獨立的 HTML 檔（見「分享對談」） |
 
 上方的卡片顯示每位今天的用量（次數 / token），到上限會標紅並自動跳過。
+
+### 模型自動檢查
+
+三家會不定期下架模型。每次啟動（和 `--check`）時，程式會先用不花額度的方式確認設定的模型還能用：
+
+| 成員 | 怎麼檢查 | 有問題時 |
+|---|---|---|
+| Gemini（agy） | `agy models` 的清單 | 換成同樣思考強度、比較省額度的模型 |
+| ChatGPT（codex） | `codex debug models` 的清單 | 換成官方建議的接替模型；思考強度不支援時改成該模型的預設值 |
+| Claude | 用 `sonnet` 這類別名就不必檢查（別名會自動指向最新版） | 對談中若回報模型不存在，改成 `sonnet` |
+
+改過的設定會寫回 `config.json`，修改前的版本備份在 `config.json.bak`，網頁上也會顯示改了什麼。對談中如果遇到「模型不存在」之類的錯誤，也會自動修正後重試一次。
+
+- 只想收到提醒、不要自動修改：在 `config.json` 加上 `"auto_fix_models": false`
+- 沒有網路時跳過檢查：`python roundtable.py --skip-model-check`
 
 ### 分享對談
 
@@ -275,7 +290,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 | 找不到 `claude`／`codex`／`agy` | 關掉視窗重開，再執行一次 `install.cmd`（或 `bash install.sh`） |
 | Claude：login reached its time limit | `claude auth login` |
 | ChatGPT：model is not supported with a ChatGPT account | 舊模型已退役，把 `model` 改成 `gpt-6.1-sol` 或 `gpt-6-luna` |
-| Gemini：unknown model／invalid model selection | 模型被下架或名稱不對：`agy models` 查正確名稱，改 `config.json` 裡 Gemini 的 `model` 和 `deep_model` |
+| Gemini：unknown model／invalid model selection | 模型被下架或名稱不對。重新啟動程式通常會自動修正；沒修好的話用 `agy models` 查正確名稱，改 `config.json` 裡 Gemini 的 `model` 和 `deep_model` |
 | Gemini：回覆是空的／沒有輸出 | `agy update` 更新；原始輸出會存在 `.runtime/raw_gemini.txt` 方便排查 |
 | `--check` 說找不到參數 | 更新 CLI，或把那位的 `lean` 改成 `false` |
 | 埠號被占用 | `python roundtable.py --port 8766` |

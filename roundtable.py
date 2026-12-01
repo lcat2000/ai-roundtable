@@ -65,6 +65,7 @@ DEFAULT_CONFIG = {
     "unlimited_default": False,     # 啟動時「不設上限」預設開關（不擋每日／每場上限，各平台額度仍有效）
     "extended_timeout_seconds": 480,     # 開啟上網或深度思考時的單次逾時
     "extended_budget_multiplier": 2.5,   # 開啟上網或深度思考時，每場 token 上限放大倍數
+    "auto_fix_models": True,             # 模型被下架時自動換成可用的模型並寫回 config.json
     "participants": [
         {"name": "Claude", "provider": "claude", "backend": "cli", "enabled": True,
          "model": "sonnet", "effort": "low", "deep_effort": "high",
@@ -830,7 +831,7 @@ def call_mock(p, topic, last, stop_event, web=False, deep=False):
 # 聊天室
 # --------------------------------------------------------------------------- #
 class Room:
-    def __init__(self, cfg, usage, demo=False):
+    def __init__(self, cfg, usage, demo=False, notices=None):
         self.cfg, self.usage, self.demo = cfg, usage, demo
         self.lock = threading.RLock()
         self.next_id = 1
@@ -841,6 +842,12 @@ class Room:
         self.deep = bool(cfg.get("deep_thinking_default"))
         self.unlimited = bool(cfg.get("unlimited_default"))
         self._reset()
+        if notices:   # 啟動時自動修正的模型：顯示在網頁上，開始第一個話題時清掉（不寫進逐字稿）
+            self.messages.append({"id": self.next_id, "role": "sys", "speaker": "",
+                                  "text": "啟動時發現模型有問題，已自動修正：" + "；".join(notices)
+                                          + "。修改前的設定備份在 config.json.bak。",
+                                  "ts": datetime.now().strftime("%H:%M:%S")})
+            self.next_id += 1
 
     def _reset(self):
         self.session += 1
@@ -1046,17 +1053,28 @@ class Room:
             web, deep = self.web, self.deep
         timeout = cfg.get("extended_timeout_seconds", 480) if (web or deep) else cfg["timeout_seconds"]
         t0 = time.time()
-        err, text, tokens, info = None, "", None, {}
-        try:
-            if p["backend"] == "mock":
-                text, tokens, info = call_mock(p, self.topic, last, self.stop_event, web, deep)
-            elif p["backend"] == "api":
-                max_out = max(800, cfg["reply_max_chars"] * 3)
-                text, tokens, info = call_api(p, system, user, timeout, max_out, web, deep)
-            else:
-                text, tokens, info = call_cli(p, system, user, timeout, self._set_proc, web, deep)
-        except Exception as e:
-            err = str(e)
+        for attempt in (1, 2):
+            err, text, tokens, info = None, "", None, {}
+            try:
+                if p["backend"] == "mock":
+                    text, tokens, info = call_mock(p, self.topic, last, self.stop_event, web, deep)
+                elif p["backend"] == "api":
+                    max_out = max(800, cfg["reply_max_chars"] * 3)
+                    text, tokens, info = call_api(p, system, user, timeout, max_out, web, deep)
+                else:
+                    text, tokens, info = call_cli(p, system, user, timeout, self._set_proc, web, deep)
+            except Exception as e:
+                err = str(e)
+            # 模型被下架之類的錯誤：自動換成可用的模型，再試一次
+            if (err and attempt == 1 and p["backend"] == "cli" and not self.stop_event.is_set()
+                    and is_model_error(p["provider"], err)):
+                note = repair_after_error(cfg, p)
+                if note:
+                    self.usage.add(p["name"], 1, 0)
+                    with self.lock:
+                        self._add("sys", "", note)
+                    continue
+            break
         exact = tokens is not None
         if p["backend"] == "mock":
             tokens = 0
@@ -1557,36 +1575,226 @@ class Handler(BaseHTTPRequestHandler):
 # --------------------------------------------------------------------------- #
 # --check / --usage
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 模型檢查與自動修正：三家會不定期下架模型。啟動時用不花額度的方式比對各 CLI 的模型清單，
+# 有問題就換成可用的模型並寫回 config.json（原設定備份在 config.json.bak）；
+# 對談中若遇到「模型不存在」類的錯誤，也會修正後重試一次。
+# --------------------------------------------------------------------------- #
 SLUG_RE = re.compile(r"(?<![\w.-])((?:gemini|claude|gpt)[a-z0-9]*(?:[-.][a-z0-9]+)+)(?![\w.-])", re.I)
+EFFORTS = ("xhigh", "medium", "high", "low", "max")
+CLAUDE_ALIASES = {"sonnet", "opus", "haiku", "fable", "default", "best", "opusplan"}
+MODEL_ERROR_PATTERNS = {
+    "antigravity": ("not recognized as a known model", "invalid model selection", "unknown model"),
+    "openai": ("not supported when using codex", "model_not_found", "does not exist or you do not have access"),
+    "claude": ("issue with the selected model", "may not exist or you may not have access", "not_found_error"),
+}
+_CONFIG_BACKED_UP = False
 
 
-def check_agy_models(p, exe):
-    """用 agy models（不花額度）確認 config.json 裡的模型還在清單上；Google 會不定期下架模型。"""
-    want = [m for m in dict.fromkeys([p.get("model", ""), p.get("deep_model", "")]) if m]
-    if not want:
-        return True
+def is_model_error(prov, err):
+    e = (err or "").lower()
+    return any(k in e for k in MODEL_ERROR_PATTERNS.get(prov, ()))
+
+
+def effort_of(slug):
+    s = (slug or "").lower()
+    for e in EFFORTS:                      # xhigh 要排在 high 前面
+        if s.endswith("-" + e):
+            return e
+    return None
+
+
+def list_agy_models(exe):
+    r = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=45, cwd=str(SANDBOX),
+                       stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+    return list(dict.fromkeys(m.group(1) for m in SLUG_RE.finditer((r.stdout or "") + "\n" + (r.stderr or ""))))
+
+
+def pick_agy(old, slugs, want_effort):
+    """挑替代模型：同樣的思考強度優先，其次挑快速省額度的系列（Hydrogen／Flash／Lite）。"""
+    gem = [s for s in slugs if s.lower().startswith("gemini")] or slugs
+    eff = effort_of(old) or want_effort
+
+    def score(s):
+        e = effort_of(s)
+        same = 0 if e == eff else (1 if e is None else 2)
+        cheap = 0 if any(k in s.lower() for k in ("hydrogen", "flash", "lite")) else 1
+        return (same, cheap)
+    return min(gem, key=score) if gem else None
+
+
+def codex_catalog(exe):
+    r = subprocess.run([exe, "debug", "models"], capture_output=True, text=True, timeout=60, cwd=str(SANDBOX),
+                       stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+    d = parse_json_loose(r.stdout)
+    models = d.get("models") if isinstance(d, dict) else None
+    return {m["slug"]: m for m in models or [] if isinstance(m, dict) and m.get("slug")}
+
+
+def pick_codex(old, cat):
+    """回傳 (新模型, 原因)；模型沒問題時回傳 (None, None)。"""
+    m = cat.get(old)
+    up = ((m or {}).get("upgrade") or {}).get("model")
+    if m and not up:
+        return None, None
+    listed = sorted((x for x in cat.values() if x.get("visibility") == "list"), key=lambda x: x.get("priority", 999))
+    if up and up in cat:
+        return up, f"官方已建議改用 {up}"
+    fam = old.rsplit("-", 1)[-1].lower() if "-" in old else ""
+    same = [x for x in listed if fam and x["slug"].lower().endswith("-" + fam)]
+    dflt = next((q["model"] for q in DEFAULT_CONFIG["participants"] if q["provider"] == "openai"), "")
+    base = [x for x in listed if x["slug"] == dflt]     # 同系列優先，其次是本程式的預設模型
+    pick = (same or base or listed or [None])[0]
+    return (pick["slug"] if pick else None), "不在你帳號的可用清單上"
+
+
+def inspect_models(p):
+    """不花額度檢查這一位的模型設定。回傳 (要改的欄位 dict, 顯示用的文字列)；不寫檔。"""
+    prov = p["provider"]
+    if p["backend"] != "cli":
+        return {}, []
+    exe = resolve_exe(p["command"])
+    if not exe:
+        return {}, [f"找不到 {p['command']}，略過"]
+    ch, notes = {}, []
+    if prov == "antigravity":
+        slugs = list_agy_models(exe)
+        if not slugs:
+            return {}, ["無法取得模型清單（可能還沒登入或沒有網路），略過"]
+        low = {x.lower() for x in slugs}
+        for k, dflt in (("model", "medium"), ("deep_model", "high")):
+            old = p.get(k)
+            if not old:
+                continue
+            if old.lower() in low:
+                notes.append(f"{k} {old} ✓")
+                continue
+            new = pick_agy(old, slugs, dflt)
+            if new:
+                ch[k] = new
+                notes.append(f"{k} {old} ✗ 已不在清單上 → 改成 {new}")
+            else:
+                notes.append(f"{k} {old} ✗ 已不在清單上，也找不到可替代的模型")
+    elif prov == "openai":
+        cat = codex_catalog(exe)
+        if not cat:
+            return {}, ["無法取得模型清單，略過"]
+        model = p.get("model") or ""
+        if model:
+            new, why = pick_codex(model, cat)
+            if new and new != model:
+                ch["model"] = new
+                notes.append(f"model {model} ✗ {why} → 改成 {new}")
+                model = new
+            elif why:
+                notes.append(f"model {model} ✗ {why}，也找不到可替代的模型")
+            else:
+                notes.append(f"model {model} ✓")
+        m = cat.get(model) or {}
+        levels = [x.get("effort") for x in m.get("supported_reasoning_levels") or [] if isinstance(x, dict)]
+        if levels:
+            for k, prefer in (("effort", m.get("default_reasoning_level")), ("deep_effort", "high")):
+                v = p.get(k)
+                if v and v not in levels:
+                    nv = prefer if prefer in levels else levels[0]
+                    ch[k] = nv
+                    notes.append(f"{k} {v} ✗ 這個模型不支援 → 改成 {nv}")
+    elif prov == "claude":
+        m = p.get("model") or ""
+        if not m or m.split("[")[0].lower() in CLAUDE_ALIASES:
+            notes.append(f"model {m or '預設'} ✓（別名會自動指向最新版）")
+        else:
+            notes.append(f"model {m}：無法免費確認；執行時若出錯會自動改成 sonnet")
+    return ch, notes
+
+
+def save_participant_changes(path, changes):
+    """把 {名稱: {欄位: 值}} 寫回 config.json；第一次寫之前先備份成 config.json.bak。"""
+    global _CONFIG_BACKED_UP
+    f = Path(path)
+    if not f.exists():
+        return False
     try:
-        r = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=60, cwd=str(SANDBOX),
-                           encoding="utf-8", errors="replace")
-        out = (r.stdout or "") + "\n" + (r.stderr or "")
-    except Exception as e:
-        print(f"  ! 無法取得模型清單：{e}")
-        return True
-    slugs = list(dict.fromkeys(m.group(1) for m in SLUG_RE.finditer(out)))
-    if not slugs:
-        print(f"  ! 無法取得模型清單（可能還沒登入）：{oneline(out, 120) or '沒有輸出'}")
-        return True
-    lower = {s.lower() for s in slugs}
-    missing = [m for m in want if m.lower() not in lower]
-    if not missing:
-        print(f"  ✓ 模型在清單上：{'、'.join(want)}")
-        return True
-    for m in missing:
-        print(f"  ✗ 模型「{m}」不在 agy models 的清單裡（可能已被 Google 下架）")
-    gem = [s for s in slugs if s.lower().startswith("gemini")]
-    print(f"    目前可用：{', '.join((gem or slugs)[:12])}")
-    print("    → 改 config.json 裡 Gemini 的 \"model\" 和 \"deep_model\"，再執行一次檢查")
-    return False
+        raw = json.loads(f.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    hit = False
+    for q in raw.get("participants") or []:
+        for name, fields in changes.items():
+            if str(q.get("name", "")).casefold() == name.casefold():
+                q.update(fields)
+                hit = True
+    if not hit:
+        return False
+    try:
+        if not _CONFIG_BACKED_UP:
+            shutil.copyfile(f, f.with_name(f.name + ".bak"))
+            _CONFIG_BACKED_UP = True
+        f.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def verify_models(cfg):
+    """啟動時檢查所有 CLI 成員的模型（平行執行，不花額度）。回傳給網頁顯示的修正摘要。"""
+    ps = [p for p in cfg["participants"] if p["enabled"] and p["backend"] == "cli"]
+    if not ps:
+        return []
+    print("== 模型檢查（不花額度）==", flush=True)
+    prepare_sandbox()
+    results = {}
+
+    def work(p):
+        try:
+            results[p["name"]] = inspect_models(p)
+        except Exception as e:
+            results[p["name"]] = ({}, [f"檢查失敗，略過：{oneline(str(e), 120)}"])
+    threads = [threading.Thread(target=work, args=(p,), daemon=True) for p in ps]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(75)
+    auto = cfg.get("auto_fix_models", True)
+    changed = {}
+    for p in ps:
+        ch, notes = results.get(p["name"], ({}, ["檢查逾時，略過"]))
+        for i, n in enumerate(notes or ["沒有可檢查的模型設定"]):
+            print(f"  {p['name'] if i == 0 else '':<8} {n if auto else n.replace('→ 改成', '→ 建議改成')}")
+        if ch and auto:
+            p.update(ch)
+            changed[p["name"]] = ch
+        elif ch:
+            print("           （config.json 設定 auto_fix_models = false，只提醒不修改）")
+    summary = []
+    if changed:
+        saved = save_participant_changes(cfg.get("_config_path", "config.json"), changed)
+        print("  → " + ("已自動改好並寫回 config.json（修改前的設定備份在 config.json.bak）" if saved
+                        else "這次執行先改用新模型（config.json 裡沒有這一位的設定，所以沒有寫回）"))
+        summary = [f"{n}：" + "、".join(f"{k} 改成 {v}" for k, v in ch.items()) for n, ch in changed.items()]
+    print(flush=True)
+    return summary
+
+
+def repair_after_error(cfg, p):
+    """對談中遇到模型類錯誤：找出可用的模型並套用。回傳要顯示的訊息；沒辦法修就回傳 None。"""
+    if not cfg.get("auto_fix_models", True):
+        return None
+    if p["provider"] == "claude":
+        ch = {} if (p.get("model") or "").split("[")[0].lower() == "sonnet" else {"model": "sonnet"}
+    else:
+        try:
+            ch, _ = inspect_models(p)
+        except Exception:
+            ch = {}
+    if not ch:
+        return None
+    p.update(ch)
+    saved = save_participant_changes(cfg.get("_config_path", "config.json"), {p["name"]: ch})
+    desc = "、".join(f"{k} 改成 {v}" for k, v in ch.items())
+    return (f"{p['name']} 的模型有問題，已自動把 {desc}"
+            + ("（已寫回 config.json，原設定備份在 config.json.bak）" if saved else "（這次執行有效）")
+            + "，馬上重試。")
 
 
 def check(cfg, usage, live=False):
@@ -1631,8 +1839,6 @@ def check(cfg, usage, live=False):
                     print(f"  ✓ 需要的參數都支援（{len(flags)} 個）")
             except Exception as e:
                 print(f"  ! 無法讀取說明：{e}")
-            if p["provider"] == "antigravity":
-                all_ok &= check_agy_models(p, exe)
         elif p["backend"] == "api":
             key = os.environ.get(p["api_key_env"], "")
             ok = bool(key)
@@ -1730,6 +1936,7 @@ def main():
     ap.add_argument("--no-browser", action="store_true", help="不要自動開瀏覽器")
     ap.add_argument("--enable", metavar="NAME", help="讓某一位重新參加圓桌（例如 --enable Claude）")
     ap.add_argument("--disable", metavar="NAME", help="讓某一位不參加圓桌（例如 --disable Gemini）")
+    ap.add_argument("--skip-model-check", action="store_true", help="啟動時不檢查模型（例如沒有網路時）")
     ap.add_argument("--list-clis", action="store_true", help=argparse.SUPPRESS)  # 給安裝程式用
     args = ap.parse_args()
 
@@ -1737,6 +1944,7 @@ def main():
         return set_enabled(args.config, args.enable or args.disable, bool(args.enable))
     load_dotenv(HERE / ".env")
     cfg = load_config(args.config)
+    cfg["_config_path"] = args.config
     if args.list_clis:
         for p in cfg["participants"]:
             if p["enabled"] and p["backend"] == "cli":
@@ -1758,6 +1966,7 @@ def main():
         return None
     if args.usage:
         return show_usage(cfg, usage)
+    notices = [] if (args.demo or args.skip_model_check) else verify_models(cfg)
     if args.check:
         sys.exit(check(cfg, usage, args.live))
 
@@ -1768,7 +1977,7 @@ def main():
         cfg["deep_thinking_default"] = True
     if args.no_limits:
         cfg["unlimited_default"] = True
-    room = Room(cfg, usage, demo=args.demo)
+    room = Room(cfg, usage, demo=args.demo, notices=notices)
     host, port = cfg["host"], int(cfg["port"])
     try:
         server = ThreadingHTTPServer((host, port), Handler)

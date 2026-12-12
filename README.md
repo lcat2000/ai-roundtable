@@ -10,6 +10,7 @@
 - **省額度設計**：換掉 CLI 內建的長篇系統提示、關閉用不到的工具，每次只送「主題 + 最近幾則對話」，並限制回覆長度。
 - **每日／每場上限**：每家各有每日呼叫次數與 token 上限，跨場次累計；到上限自動跳過或停止。
 - **上網查資料、深度思考**：兩個開關，需要時再開，對談中也能切換。
+- **工作規劃模式**：討論怎麼完成一項工作。一位先提出計畫，其他人查證、挑問題，最後由規劃者定案；不受圓桌上限限制，可以匯出定案計畫。
 - **網頁即時觀看**：插話、再聊一輪、停止；逐字稿自動存成 Markdown。
 - **單一 Python 檔**：只用標準函式庫（Python 3.9+），Windows / macOS / Linux 都能跑。
 - **本機執行、注重安全**：只綁 `127.0.0.1`，操作需要隨機 token 並檢查 Host header；CLI 在空資料夾、唯讀或沙箱模式下執行。
@@ -183,7 +184,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 `http://127.0.0.1:8765` 只有你自己的電腦打得開，要分享請用「**匯出分享頁**」：按一下就下載一個獨立的 HTML 檔，樣式和網頁一樣（支援深色模式、手機），可以直接寄給別人、上傳到網站或放進 GitHub Pages。`transcripts/` 裡也會另存一份同名 `.html`。
 
 - 分享頁只有對談內容：話題、與會者、每則發言（含「上網 N 次」「深度思考」標記），不含用量數字、錯誤訊息或任何程式碼。
-- AI 的回覆一律當純文字處理（HTML 會被跳脫），網址會變成連結，分享出去不會執行任何東西。
+- AI 的回覆會先跳脫所有 HTML，只轉換標題、表格、清單、粗體等 Markdown 格式，網址會變成連結；分享出去不會執行任何東西。
 - 之前聊過的場次：`python roundtable.py --export transcripts/xxx.md`，在同一個資料夾產生 `.html`。
 - **不要**把 8765 埠開放到區網或用 ngrok 之類的工具開到外網：那個頁面能開新話題、插話，等於讓別人用你的額度。
 
@@ -204,6 +205,24 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 - Gemini 讀完整網頁：Antigravity 預設「讀取網址」要人工同意，非互動模式會自動拒絕，所以 Gemini 主要靠搜尋結果摘要。若要讓它讀網頁內文，在 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow` 加上 `"read_url(*)"`（會套用到你所有的 agy 使用，請自行評估）。
 
 ---
+
+## 工作規劃模式
+
+用來討論怎麼完成一項工作，例如導入新系統、準備一場活動、規劃一趟旅行。網頁下方切到「工作規劃」，寫下要完成的工作（目標、期限、人力、預算、限制），選好規劃者和檢查者，按「開始規劃」：
+
+| 步驟 | 誰負責 | 做什麼 |
+|---|---|---|
+| 1. 規劃 | 規劃者（預設 Claude） | 提出完整計畫：目標與驗收標準、執行步驟（負責角色、資源、時間、完成條件）、時程與里程碑、資源與預算、風險與因應、待決事項、資料來源 |
+| 2. 檢查 | 其他人依序檢查 | 檢查可行性、遺漏的步驟、相依關係、時程與預算、風險，以及引用的事實是否正確，列出問題與建議修正；後一位看得到前一位的意見 |
+| 3. 定案 | 規劃者 | 逐條判斷檢查意見，輸出完整的定案版，最後附「修改紀錄」 |
+
+- 「上網查證」預設開啟，每一步都會查證計畫用到的事實、規定、工具功能與價格；不需要時可以關掉。深度思考也預設開啟。
+- 不受圓桌的次數與 token 上限限制，也不限字數。各平台自己的額度仍然有效，用量照樣記在 `usage.json`。每一步逾時 20 分鐘（`plan_timeout_seconds`）。
+- 進行中可以插話補充需求，下一步會參考；按「停止」之後，可以按「繼續」從中斷的那一步接著做。某位檢查者出錯時會略過它，繼續下一步。
+- 定案後，在下方輸入修改要求（例如「第二階段要在一週內完成」），規劃者會改出新版。
+- 「匯出定案計畫」只匯出最新的定案版（HTML），`transcripts` 資料夾也會另存一份 Markdown，方便再編輯；「匯出分享頁」則包含規劃、檢查、定案的完整過程。
+- 每一步都會輸出長篇內容（開啟上網時還會多次搜尋），一次完整規劃的用量比一般對談多很多，建議先用 `--demo` 熟悉流程。
+- 計畫由 AI 規劃並交叉檢查，引用的事實、規定和價格仍可能有誤或變動，執行前請再確認一次。
 
 ## 不設上限模式
 
@@ -318,6 +337,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 - Built-in **daily and per-session limits** (calls and tokens) so a long debate never drains your quota.
 - Lean prompts: replaces the CLIs' long agent system prompts, disables unneeded tools, sends only the topic plus the last few messages, and caps reply length.
 - Optional **web search** and **deep thinking** toggles.
+- **Work planning mode**: discuss how to get a piece of work done. One AI drafts a plan (goals, steps, timeline, budget, risks), the others review it one by one with optional web fact-checking, then the planner produces a final version with a change log. No roundtable limits in this mode; export the final plan as a standalone page.
 - Single Python file, standard library only (Python 3.9+). Local only (`127.0.0.1`), random per-run token and Host-header check on every action.
 
 Quick start:

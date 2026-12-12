@@ -66,6 +66,7 @@ DEFAULT_CONFIG = {
     "extended_timeout_seconds": 480,     # 開啟上網或深度思考時的單次逾時
     "extended_budget_multiplier": 2.5,   # 開啟上網或深度思考時，每場 token 上限放大倍數
     "auto_fix_models": True,             # 模型被下架時自動換成可用的模型並寫回 config.json
+    "plan_timeout_seconds": 1200,        # 工作規劃模式每一步的逾時（上網查證、長篇輸出比較久）
     "participants": [
         {"name": "Claude", "provider": "claude", "backend": "cli", "enabled": True,
          "model": "sonnet", "effort": "low", "deep_effort": "high",
@@ -828,6 +829,174 @@ def call_mock(p, topic, last, stop_event, web=False, deep=False):
 
 
 # --------------------------------------------------------------------------- #
+# 工作規劃模式：討論怎麼完成一項工作。一位提出計畫 → 其他人逐一查證、挑問題 → 規劃者依意見修正後定案
+# 這個模式不受圓桌的次數／token 上限限制，也不限字數（各平台自己的額度仍然有效）。
+# --------------------------------------------------------------------------- #
+PLAN_STAGE_LABEL = {"plan": "初版計畫", "review": "檢查意見", "final": "定案版", "revise": "修改版"}
+PLAN_STAGE_DOING = {"plan": "規劃中", "review": "檢查中", "final": "定案中", "revise": "修改中"}
+PLAN_STEP_VERB = {"plan": "規劃", "review": "檢查", "final": "定案", "revise": "修改"}
+
+PLAN_FORMAT = """請提出完成這項工作的完整計畫，用 Markdown 依下列格式輸出：
+
+## 目標與範圍
+這項工作要達成什麼、怎樣算完成（驗收標準）、哪些不在範圍內。需求沒寫清楚的地方，先用合理的假設規劃，並在這裡寫出你的假設。
+
+## 執行步驟
+依先後順序列成表格：
+| 階段 | 工作項目 | 負責角色 | 需要的資源或工具 | 預估時間 | 怎樣算完成 |
+標出哪些項目可以同時進行、哪些要等前一步完成。
+
+## 時程與里程碑
+關鍵的檢查點和日期（或第幾週）。
+
+## 資源與預算
+人力、工具、費用分項估算，標明幣別。
+
+## 風險與因應
+| 風險 | 可能性 | 影響 | 預防或因應方式 |
+
+## 需要先確認或決定的事項
+清單：要問誰、什麼時候要決定。
+
+## 資料來源
+列出你實際查到的網址（沒有上網就寫「無」）。
+
+要求：步驟要具體、可以照著做；時間和成本要合理估算。引用的事實、規定、工具功能或價格不確定時，標明「未確認」。"""
+
+REVIEW_FORMAT = """請檢查這份計畫，重點看：
+1. 照著做能不能達成目標、有沒有漏掉必要的步驟
+2. 步驟順序和相依關係是否合理、時程是否可行
+3. 人力、資源與預算的估算是否實際
+4. 有沒有漏掉的風險、因應方式是否可行
+5. 引用的事實、規定、工具功能或價格是否正確、有沒有過時
+6. 是否符合需求和限制條件
+
+用 Markdown 依下列格式輸出：
+
+## 檢查結論
+一句話：可以直接執行、小幅修改，或需要大改。
+
+## 問題清單
+| 嚴重度 | 位置 | 問題 | 建議修正 | 依據或來源 |
+嚴重度：高＝照原計畫會失敗或出大問題；中＝效果明顯變差或成本增加；低＝建議。位置寫哪一段、哪一個步驟。
+
+## 做得好的地方
+簡短幾點。
+
+不要重寫整份計畫。"""
+
+FINAL_FORMAT = """請根據檢查意見完成「定案版」計畫：
+- 逐條判斷每個意見：正確就修正；你判斷意見不正確的，可以不採納，但要說明理由。
+- 輸出完整的定案版計畫，格式和初版相同（不要只寫差異）。
+- 最後加一節「## 修改紀錄」，列出採納與未採納的意見和理由。"""
+
+REVISE_FORMAT = """請依照主持人的修改要求調整計畫。
+輸出完整的新版計畫，格式和目前的定案版相同（不要只寫差異），最後在「## 修改紀錄」說明這次改了什麼。"""
+
+
+def build_plan_system(cfg, p, kind, deep=False, web=True):
+    role = {"plan": "規劃者，負責提出完成這項工作的完整計畫",
+            "review": "檢查者，負責找出計畫裡的問題並提出修正建議",
+            "final": "規劃者，負責根據檢查意見完成定案版計畫",
+            "revise": "規劃者，負責依照主持人的要求修改計畫"}[kind]
+    s = (f"你是「{p['name']}」，在 AI 圓桌擔任{role}。今天是 {datetime.now():%Y-%m-%d}。"
+         f"請用{cfg['language']}回答，使用 Markdown（標題、表格、清單）。")
+    if web:
+        s += ("請上網查證計畫用到的事實、規定、工具功能、價格與時程，不要憑記憶臆測；"
+              "查不到或無法確認的要標明「未確認」，並附上實際查到的網址。")
+    else:
+        s += "這次不能上網，請依你既有的知識作答；不確定或可能過時的地方要標明「需要查證」。"
+    s += "不要讀寫檔案或執行指令；只輸出要給主持人看的內容，不要寫開場白或客套話。"
+    if deep:
+        s += "動筆前先仔細推敲步驟、相依關係和風險，確認可行再寫。"
+    if p.get("persona"):
+        s += f"你的角色設定：{p['persona']}。"
+    return re.sub(r'[\r\n"%]', " ", s)
+
+
+def plan_parts(plan, messages):
+    """從訊息裡找出初版、檢查意見、目前的定案版，以及主持人的補充。"""
+    ai = [m for m in messages if m["role"] == "ai"]
+    draft = next((m for m in reversed(ai) if m.get("stage") == "plan"), None)
+    reviews = [m for m in ai if m.get("stage") == "review" and draft and m["id"] > draft["id"]]
+    final = next((m for m in reversed(ai) if m.get("stage") in ("final", "revise")), None)
+    notes = [m for m in messages if m["role"] == "mod" and m["id"] > plan["request_id"]]
+    return draft, reviews, final, notes
+
+
+def build_plan_user(cfg, plan, messages, p, kind):
+    draft, reviews, final, notes = plan_parts(plan, messages)
+    mod = cfg["moderator_name"]
+    out = ["【要完成的工作】", plan["request"], ""]
+
+    def add_notes(items, title=f"【{mod}的補充】"):
+        if items:
+            out.append(title)
+            out.extend(f"- {m['text']}" for m in items)
+            out.append("")
+
+    if kind == "plan":
+        add_notes(notes)
+        out.append(PLAN_FORMAT)
+    elif kind == "review":
+        if not draft:
+            raise RuntimeError("找不到初版計畫，無法檢查")
+        out += [f"【{draft['speaker']} 提出的初版計畫】", draft["text"], ""]
+        if reviews:
+            out.append("【其他檢查者已經提出的意見】（可以補充，或指出你認為不正確的地方）")
+            for r in reviews:
+                out += [f"[{r['speaker']}]", r["text"], ""]
+        add_notes(notes)
+        out.append(REVIEW_FORMAT)
+    elif kind == "final":
+        if not draft:
+            raise RuntimeError("找不到初版計畫，無法定案")
+        out += ["【你的初版計畫】", draft["text"], "", "【檢查意見】"]
+        for r in reviews:
+            out += [f"[{r['speaker']}]", r["text"], ""]
+        if not reviews:
+            out += ["（這次沒有收到檢查意見，請自己再檢查一次）", ""]
+        add_notes(notes)
+        out.append(FINAL_FORMAT)
+    else:  # revise
+        base = final or draft
+        if not base:
+            raise RuntimeError("找不到可以修改的計畫")
+        out += ["【目前的定案版】", base["text"], ""]
+        add_notes([m for m in notes if m["id"] > base["id"]], f"【{mod}的修改要求】")
+        out.append(REVISE_FORMAT)
+    return "\n".join(out)
+
+
+def call_mock_plan(p, kind, plan, stop_event):
+    """示範模式：不花 token，產生看起來像真的規劃流程。"""
+    stop_event.wait(random.uniform(1.0, 2.0))
+    req = clip(plan["request"].splitlines()[0] if plan["request"] else "", 40)
+    if kind == "review":
+        text = ("## 檢查結論\n小幅修改即可（示範）。\n\n## 問題清單\n"
+                "| 嚴重度 | 位置 | 問題 | 建議修正 | 依據或來源 |\n|---|---|---|---|---|\n"
+                "| 高 | 執行步驟 第 3 項 | 示範：要等第 2 項完成才能開始，時程卻排成同時進行 | 往後挪一週，或先做不相依的部分 | |\n"
+                "| 中 | 資源與預算 | 示範：沒算到教育訓練的時間 | 每人預留半天 | https://example.com/guide |\n"
+                "| 低 | 風險與因應 | 示範：可以補上回復計畫 | 加一列「失敗時怎麼退回原狀」 | |\n\n"
+                f"## 做得好的地方\n- 步驟寫得具體\n- 每一步都有完成條件\n\n（{p['name']} 的示範檢查意見）")
+        return text, None, {"searches": random.choice([0, 2, 3])}
+    title = {"plan": "示範計畫（初版）", "final": "示範計畫（定案版）", "revise": "示範計畫（修改版）"}[kind]
+    text = (f"## 目標與範圍\n{req}　{title}。這是示範模式的假資料，沒有實際上網。\n\n"
+            "## 執行步驟\n| 階段 | 工作項目 | 負責角色 | 需要的資源或工具 | 預估時間 | 怎樣算完成 |\n|---|---|---|---|---|---|\n"
+            "| 準備 | 1. 盤點現況 | 專案負責人 | 盤點表 | 3 天 | 清單經主管確認 |\n"
+            "| 準備 | 2. 確認需求與限制 | 專案負責人 | 訪談 | 2 天 | **需求文件定稿** |\n"
+            "| 執行 | 3. 分批導入 | 執行小組 | 測試環境 | 2 週 | 每批驗收通過 |\n"
+            "| 收尾 | 4. 教育訓練與交接 | 專案負責人 | 簡報 | 3 天 | 使用者能自行操作 |\n\n"
+            "## 時程與里程碑\n- 第 1 週：需求定稿\n- 第 3 週：導入完成\n- 第 4 週：結案\n\n"
+            "## 風險與因應\n| 風險 | 可能性 | 影響 | 預防或因應方式 |\n|---|---|---|---|\n"
+            "| 示範：關鍵人員請假 | 中 | 高 | 指定代理人 |\n\n"
+            "## 需要先確認或決定的事項\n- [ ] 預算上限（找主管，第 1 週前）\n\n## 資料來源\n- https://example.com/guide")
+    if kind in ("final", "revise"):
+        text += "\n\n## 修改紀錄\n- 採納：第 3 項往後挪一週（相依關係）\n- 採納：預留教育訓練時間\n- 未採納：回復計畫（範圍外，另案處理）"
+    return text, None, {"searches": random.choice([0, 3, 5])}
+
+
+# --------------------------------------------------------------------------- #
 # 聊天室
 # --------------------------------------------------------------------------- #
 class Room:
@@ -863,6 +1032,9 @@ class Room:
         self.stop_event = threading.Event()
         self.thread = None
         self.transcript = None
+        self.mode = "chat"          # chat = 自由對談；plan = 工作規劃
+        self.plan = None
+        self.current_task = None
 
     # ---- 訊息 ----
     def _add(self, role, speaker, text, **meta):
@@ -885,6 +1057,8 @@ class Room:
             else:
                 who = self.cfg["moderator_name"] if m["role"] == "mod" else m["speaker"]
                 extra = f"・上網 {m['web']} 次" if m.get("web") else ""
+                if m.get("stage"):
+                    extra += f"・{PLAN_STAGE_LABEL.get(m['stage'], m['stage'])}"
                 line = f"**{who}**（{m['ts']}{extra}）\n\n{m['text']}\n\n"
             with self.transcript.open("a", encoding="utf-8") as f:
                 f.write(line)
@@ -896,6 +1070,10 @@ class Room:
         return self.thread is not None and self.thread.is_alive()
 
     def modes_text(self):
+        if self.mode == "plan":
+            web = self.plan.get("web", True) if self.plan else True
+            return ("工作規劃" + ("・上網查證" if web else "・不上網") + ("・深度思考" if self.deep else "")
+                    + "・不受圓桌上限限制")
         on = [x for x, v in (("上網查資料", self.web), ("深度思考", self.deep), ("不設上限", self.unlimited)) if v]
         return "、".join(on) if on else "標準模式（不上網、低思考強度）"
 
@@ -914,6 +1092,51 @@ class Room:
             self.topic = topic[:500]
             self._add("sys", "", f"新話題：{self.topic}　（{self.modes_text()}）")
             return self._launch(rounds)
+
+    def start_plan(self, request, planner=None, reviewers=None, deep=None, web=None):
+        request = (request or "").strip()[:4000]
+        if not request:
+            return "請先寫下要完成的工作"
+        people = [p for p in self.cfg["participants"] if p["enabled"]]
+        names = [p["name"] for p in people]
+        if len(people) < 2:
+            return "工作規劃需要至少兩位啟用的 AI（一位規劃、一位檢查）"
+        planner = planner if planner in names else names[0]
+        if reviewers is None:
+            reviewers = [n for n in names if n != planner]
+        reviewers = [n for n in dict.fromkeys(reviewers) if n in names and n != planner]
+        if not reviewers:
+            return "請至少選一位檢查者"
+        with self.lock:
+            if self.running():
+                return "正在進行中，請先按「停止」"
+            if deep is not None:
+                self.deep = bool(deep)
+            self._reset()
+            self.mode = "plan"
+            first = re.split(r"[，,。；;！!？?]", request.splitlines()[0].strip())[0].strip()
+            self.topic = f"工作規劃：{clip(first, 30)}"
+            steps = [("plan", planner)] + [("review", r) for r in reviewers] + [("final", planner)]
+            self.plan = {"request": request, "request_id": 0, "planner": planner, "reviewers": reviewers,
+                         "steps": steps, "states": ["pending"] * len(steps), "next": 0, "final_id": None,
+                         "web": True if web is None else bool(web)}
+            flow = f"{planner} 規劃 → {'、'.join(reviewers)} 檢查 → {planner} 定案"
+            self._add("sys", "", f"工作規劃開始：{flow}（{self.modes_text()}；每一步可能要幾分鐘）")
+            self.plan["request_id"] = self._add("mod", self.cfg["moderator_name"], request)["id"]
+            return self._launch_plan()
+
+    def plan_finished(self):
+        return bool(self.plan) and self.plan["next"] >= len(self.plan["steps"])
+
+    def _launch_plan(self):
+        pl = self.plan
+        for i in range(pl["next"], len(pl["steps"])):
+            pl["states"][i] = "pending"
+        self.stop_event = threading.Event()
+        self.status = "running"
+        self.thread = threading.Thread(target=self._run_plan, daemon=True)
+        self.thread.start()
+        return None
 
     def set_options(self, web=None, deep=None, unlimited=None):
         with self.lock:
@@ -948,6 +1171,11 @@ class Room:
                 return "正在對談中"
             if not self.topic:
                 return "請先開始一個話題"
+            if self.mode == "plan":
+                if self.plan_finished():
+                    return "已經定案了；想調整的話，在下方輸入修改要求"
+                self._add("sys", "", "從中斷的那一步繼續。")
+                return self._launch_plan()
             return self._launch(rounds)
 
     def say(self, text):
@@ -958,8 +1186,14 @@ class Room:
             if not self.topic:
                 return "請先開始一個話題"
             self._add("mod", self.cfg["moderator_name"], text)
-            if not self.running():
-                return self._launch(1)
+            if self.running():
+                return None
+            if self.mode == "plan":
+                if self.plan_finished():      # 定案後的修改要求：規劃者改出新版
+                    self.plan["steps"].append(("revise", self.plan["planner"]))
+                    self.plan["states"].append("pending")
+                return self._launch_plan()
+            return self._launch(1)
         return None
 
     def stop(self):
@@ -1042,24 +1276,92 @@ class Room:
                                          "可以插話，或按「再聊一輪」。")
                 self.status = "done"
 
-    def _turn(self, p, people):
+    def _run_plan(self):
+        pl = self.plan
+        people = [p for p in self.cfg["participants"] if p["enabled"]]
+        byname = {p["name"]: p for p in people}
+        ended_by = None
+        try:
+            while pl["next"] < len(pl["steps"]) and not self.stop_event.is_set():
+                i = pl["next"]
+                kind, name = pl["steps"][i]
+                p = byname.get(name)
+                if p is None:
+                    ended_by = f"{name} 沒有啟用，無法進行「{PLAN_STEP_VERB[kind]}」。"
+                    break
+                with self.lock:
+                    pl["states"][i] = "running"
+                ok = self._turn(p, people, task=kind)
+                with self.lock:
+                    if self.stop_event.is_set():
+                        pl["states"][i] = "pending"
+                        break
+                    if ok:
+                        pl["states"][i] = "done"
+                        pl["next"] = i + 1
+                        if kind in ("final", "revise"):
+                            pl["final_id"] = self.messages[-1]["id"]
+                        continue
+                    pl["states"][i] = "failed"
+                    if kind == "review":
+                        done = any(k == "review" and st == "done" for (k, _), st in zip(pl["steps"], pl["states"]))
+                        more_reviews = any(k == "review" for k, _ in pl["steps"][i + 1:])
+                        if done or more_reviews:
+                            self._add("sys", "", f"{name} 的檢查沒有完成，先略過，繼續下一步。")
+                            pl["next"] = i + 1
+                            continue
+                    ended_by = f"{name} 的「{PLAN_STEP_VERB[kind]}」沒有完成。可以按「繼續」重試這一步。"
+                    break
+        except Exception as e:  # 保險
+            ended_by = f"發生未預期錯誤：{e}"
+        finally:
+            with self.lock:
+                self.current = None
+                self.current_task = None
+                if ended_by:
+                    self._add("sys", "", ended_by)
+                elif self.stop_event.is_set():
+                    self._add("sys", "", "已停止。按「繼續」可以從這一步接著做。")
+                elif self.plan_finished():
+                    self._add("sys", "", "已定案 ✓ 可以按「匯出定案計畫」下載。想調整的話，在下方輸入修改要求，"
+                                         f"{pl['planner']} 會改出新版。")
+                self.status = "done"
+
+    def _turn(self, p, people, task=None):
         cfg = self.cfg
         with self.lock:
             self.current = p["name"]
-            others = "、".join(q["name"] for q in people if q is not p) or "（無）"
-            system = build_system(cfg, p, others, self.web, self.deep)
-            user = build_user(cfg, self.topic, self.messages, p)
-            last = next((m["speaker"] for m in reversed(self.messages) if m["role"] == "ai"), None)
             web, deep = self.web, self.deep
-        timeout = cfg.get("extended_timeout_seconds", 480) if (web or deep) else cfg["timeout_seconds"]
+            if task:                     # 工作規劃：不限字數；是否上網依開始時的選擇
+                web = self.plan.get("web", True)
+                self.current_task = PLAN_STAGE_DOING[task] + ("（上網查證中）" if web else "")
+                try:
+                    system = build_plan_system(cfg, p, task, deep, web)
+                    user = build_plan_user(cfg, self.plan, self.messages, p, task)
+                except RuntimeError as e:
+                    self.current = self.current_task = None
+                    self._add("sys", "", f"{p['name']} 無法開始：{e}")
+                    return False
+            else:
+                others = "、".join(q["name"] for q in people if q is not p) or "（無）"
+                system = build_system(cfg, p, others, self.web, self.deep)
+                user = build_user(cfg, self.topic, self.messages, p)
+            last = next((m["speaker"] for m in reversed(self.messages) if m["role"] == "ai"), None)
+        if task:
+            timeout = cfg.get("plan_timeout_seconds", 1200)
+        else:
+            timeout = cfg.get("extended_timeout_seconds", 480) if (web or deep) else cfg["timeout_seconds"]
         t0 = time.time()
         for attempt in (1, 2):
             err, text, tokens, info = None, "", None, {}
             try:
                 if p["backend"] == "mock":
-                    text, tokens, info = call_mock(p, self.topic, last, self.stop_event, web, deep)
+                    if task:
+                        text, tokens, info = call_mock_plan(p, task, self.plan, self.stop_event)
+                    else:
+                        text, tokens, info = call_mock(p, self.topic, last, self.stop_event, web, deep)
                 elif p["backend"] == "api":
-                    max_out = max(800, cfg["reply_max_chars"] * 3)
+                    max_out = 16000 if task else max(800, cfg["reply_max_chars"] * 3)
                     text, tokens, info = call_api(p, system, user, timeout, max_out, web, deep)
                 else:
                     text, tokens, info = call_cli(p, system, user, timeout, self._set_proc, web, deep)
@@ -1084,6 +1386,7 @@ class Room:
             self.usage.add(p["name"], 1, tokens)
         with self.lock:
             self.current = None
+            self.current_task = None
             self.session_tokens += tokens if p["backend"] != "mock" else 0
             if self.stop_event.is_set():
                 return False
@@ -1091,14 +1394,15 @@ class Room:
                 self.fails[p["name"]] = self.fails.get(p["name"], 0) + 1
                 hint = error_hint(err)
                 self._add("sys", "", f"{p['name']} 發生錯誤：{clip(err, 300)}" + (f"　→ {hint}" if hint else ""))
-                if self.fails[p["name"]] >= 2:
+                if self.fails[p["name"]] >= 2 and self.mode == "chat":
                     self.disabled[p["name"]] = "連續錯誤，本場暫停"
                     self._add("sys", "", f"{p['name']} 連續出錯，本場先暫停它（可先執行 --check 排查）。")
                 return False
             self.fails[p["name"]] = 0
+            meta = {"stage": task} if task else {}
             self._add("ai", p["name"], clean_reply(text, p["name"]),
                       tokens=tokens, exact=exact, secs=round(time.time() - t0, 1),
-                      web=int((info or {}).get("searches") or 0), deep=deep)
+                      web=int((info or {}).get("searches") or 0), deep=deep, **meta)
             return True
 
     def export_html(self):
@@ -1119,6 +1423,29 @@ class Room:
                 pass
         return name, html
 
+    def export_plan_html(self):
+        """只有定案版計畫的分享頁：回傳 (檔名, HTML)；同時在逐字稿旁另存 .html 和 .md。"""
+        with self.lock:
+            if not self.plan or not self.plan.get("final_id"):
+                return None, None
+            final = next((dict(m) for m in self.messages if m["id"] == self.plan["final_id"]), None)
+            plan = dict(self.plan)
+            topic, transcript = self.topic, self.transcript
+            started = transcript.stem[:15] if transcript else datetime.now().strftime("%Y%m%d-%H%M%S")
+        if not final:
+            return None, None
+        when = datetime.now().strftime("%Y-%m-%d %H:%M")
+        html = render_plan_export(self.cfg, topic, plan, final, when)
+        name = export_name(topic, started[:13]).replace(".html", "_定案.html")
+        if transcript is not None:
+            try:
+                base = transcript.with_name(transcript.stem + "_定案")
+                base.with_suffix(".html").write_text(html, "utf-8")
+                base.with_suffix(".md").write_text(f"# {topic}\n\n{final['text']}\n", "utf-8")
+            except OSError:
+                pass
+        return name, html
+
     # ---- 狀態 ----
     def snapshot(self, since):
         with self.lock:
@@ -1134,7 +1461,8 @@ class Room:
                 parts.append({
                     "name": p["name"], "color": p["color"], "label": label,
                     "enabled": p["enabled"],
-                    "disabled": self.disabled.get(p["name"]) or (None if self.unlimited else block_reason(p, self.usage)),
+                    "disabled": self.disabled.get(p["name"]) or (None if (self.unlimited or self.mode == "plan")
+                                                                 else block_reason(p, self.usage)),
                     "calls": u["calls"], "max_calls": p["daily_max_calls"],
                     "tokens": u["tokens"], "max_tokens": p["daily_max_tokens"],
                 })
@@ -1144,9 +1472,16 @@ class Room:
                 "rounds_target": self.rounds_target,
                 "max_rounds": 99 if self.unlimited else self.cfg["max_rounds_per_session"],
                 "default_rounds": self.cfg["default_rounds"],
-                "session_tokens": self.session_tokens, "session_max_tokens": self.session_cap(),
+                "session_tokens": self.session_tokens,
+                "session_max_tokens": 0 if self.mode == "plan" else self.session_cap(),
                 "web": self.web, "deep": self.deep, "unlimited": self.unlimited,
                 "demo": self.demo, "participants": parts,
+                "mode": self.mode, "current_task": self.current_task,
+                "plan": None if not self.plan else {
+                    "planner": self.plan["planner"], "reviewers": self.plan["reviewers"],
+                    "steps": [{"kind": k, "name": n, "verb": PLAN_STEP_VERB[k], "state": st}
+                              for (k, n), st in zip(self.plan["steps"], self.plan["states"])],
+                    "finished": self.plan_finished(), "final_id": self.plan["final_id"]},
                 "messages": [m for m in self.messages if m["id"] > since],
                 "transcript": str(self.transcript.relative_to(HERE)) if self.transcript else "",
             }
@@ -1192,6 +1527,23 @@ h1{font-size:22px;line-height:1.45;margin:0 0 14px}
 .mod .bub{background:var(--mod);color:var(--modink);border:none}
 .mod .meta,.mod .meta b{color:inherit;opacity:.75}
 code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em;background:#8881;padding:0 4px;border-radius:4px}
+.md p{margin:.3em 0}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md h2,.md h3,.md h4,.md h5,.md h6{margin:.9em 0 .35em;line-height:1.4}
+.md h2{font-size:1.18em}.md h3{font-size:1.1em}.md h4{font-size:1.02em}.md h5,.md h6{font-size:.96em}
+.md ul,.md ol{margin:.3em 0;padding-left:1.4em}.md li.l2{margin-left:1.3em}
+.md .tbl{overflow-x:auto;margin:.5em 0}
+.md table{border-collapse:collapse;font-size:.92em;min-width:100%}
+.md th,.md td{border:1px solid var(--line);padding:4px 8px;vertical-align:top;text-align:left}
+.md th{background:#8881;font-weight:600;white-space:nowrap}
+.md blockquote{margin:.4em 0;padding:.1em .8em;border-left:3px solid var(--line);color:var(--muted)}
+.md pre{background:#8881;padding:8px 10px;border-radius:6px;overflow-x:auto;white-space:pre-wrap}
+.md hr{border:none;border-top:1px solid var(--line);margin:.8em 0}
+.stg{border-color:var(--c)!important;color:var(--ink)}
+.msg.final .bub{border:2px solid var(--c);box-shadow:0 2px 10px #0000000d}
+.req{margin:18px 0 6px;border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:8px 14px;font-size:14px}
+.req summary{cursor:pointer;color:var(--muted)}
+.doc{margin:12px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 22px;overflow-wrap:anywhere}
+.doc .md h2:first-child{margin-top:0}
 .foot{border-top:1px solid var(--line);margin-top:12px;padding:16px 0 32px;font-size:12.5px;color:var(--muted)}
 @media (max-width:640px){.top,.wrap{padding-left:12px;padding-right:12px}.av{width:28px;height:28px;font-size:12px}}
 </style></head><body>
@@ -1219,6 +1571,137 @@ def fmt_html(text):
     return h.replace("\n", "<br>")
 
 
+# ---- Markdown（安全版）：先跳脫所有文字，只產生固定幾種標籤；網頁上的 JS 版本與這裡逐字對應 ----
+MD_LINK_RE = re.compile(r"\[([^\]\n]{1,300})\]\((https?://[^\s()<>]+)\)")
+MD_URL_RE = re.compile("https?://[^\\s<>\"'）」』】，。；、\x00]+")
+MD_TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$")
+MD_UL_RE = re.compile(r"^(\s*)[-*•]\s+(.*)$")
+MD_OL_RE = re.compile(r"^(\s*)(\d{1,3})[.)]\s+(.*)$")
+
+
+def trim_url(u):
+    while u and (u[-1] in ".,;:!?" or (u[-1] == ")" and u.count("(") < u.count(")"))):
+        u = u[:-1]
+    return u
+
+
+def md_inline(text):
+    links = []
+
+    def keep(label, url):
+        links.append(f'<a href="{esc_html(url)}" rel="noopener noreferrer nofollow">{esc_html(label)}</a>')
+        return f"\x00{len(links) - 1}\x00"
+    t = (text or "").replace("\x00", "")
+    t = MD_LINK_RE.sub(lambda m: keep(m.group(1), m.group(2)), t)
+
+    def bare(m):
+        u = trim_url(m.group(0))
+        return keep(u, u) + m.group(0)[len(u):]
+    t = MD_URL_RE.sub(bare, t)
+    h = esc_html(t)
+    h = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", h)
+    h = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", h)
+    return re.sub("\x00(\\d+)\x00", lambda m: links[int(m.group(1))], h)
+
+
+def md_cells(line):
+    t = line.strip()
+    if t.startswith("|"):
+        t = t[1:]
+    if t.endswith("|"):
+        t = t[:-1]
+    return [c.strip() for c in t.split("|")]
+
+
+def md_html(text):
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out, para, i, n = [], [], 0, len(lines)
+
+    def flush():
+        if para:
+            out.append("<p>" + "<br>".join(md_inline(x) for x in para) + "</p>")
+            para.clear()
+    while i < n:
+        line = lines[i]
+        st = line.strip()
+        if not st:
+            flush()
+            i += 1
+            continue
+        if st.startswith("```"):
+            flush()
+            j, code = i + 1, []
+            while j < n and not lines[j].strip().startswith("```"):
+                code.append(lines[j])
+                j += 1
+            out.append("<pre><code>" + esc_html("\n".join(code)) + "</code></pre>")
+            i = j + 1
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)$", st)
+        if m:
+            flush()
+            lv = min(len(m.group(1)) + 1, 6)
+            out.append(f"<h{lv}>{md_inline(m.group(2).rstrip('#').strip())}</h{lv}>")
+            i += 1
+            continue
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", st):
+            flush()
+            out.append("<hr>")
+            i += 1
+            continue
+        if st.startswith("|") and i + 1 < n and MD_TABLE_SEP_RE.match(lines[i + 1].strip()):
+            flush()
+            head = md_cells(st)
+            rows, j = [], i + 2
+            while j < n and lines[j].strip().startswith("|"):
+                rows.append(md_cells(lines[j]))
+                j += 1
+            th = "".join(f"<th>{md_inline(c)}</th>" for c in head)
+            body = "".join("<tr>" + "".join(f"<td>{md_inline(c)}</td>" for c in r) + "</tr>" for r in rows)
+            out.append(f'<div class="tbl"><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>')
+            i = j
+            continue
+        if st.startswith(">"):
+            flush()
+            q, j = [], i
+            while j < n and lines[j].strip().startswith(">"):
+                q.append(re.sub(r"^>\s?", "", lines[j].strip()))
+                j += 1
+            out.append("<blockquote>" + "<br>".join(md_inline(x) for x in q) + "</blockquote>")
+            i = j
+            continue
+        mu, mo = MD_UL_RE.match(line), MD_OL_RE.match(line)
+        if mu or mo:
+            flush()
+            tag = "ul" if mu else "ol"
+            items, j = [], i
+            while j < n:
+                ln = lines[j]
+                a = MD_UL_RE.match(ln) if tag == "ul" else MD_OL_RE.match(ln)
+                if a:
+                    ind, body = len(a.group(1).replace("\t", "    ")), a.group(2 if tag == "ul" else 3)
+                    tm = re.match(r"^\[([ xX])\]\s+(.*)$", body)
+                    if tm:
+                        body = ("☑ " if tm.group(1) != " " else "☐ ") + tm.group(2)
+                    items.append([ind, [body]])
+                    j += 1
+                elif items and ln.strip() and ln[:1] in (" ", "\t") and not (MD_UL_RE.match(ln) or MD_OL_RE.match(ln)):
+                    items[-1][1].append(ln.strip())
+                    j += 1
+                else:
+                    break
+            base = min(x[0] for x in items)
+            lis = "".join(("<li class=\"l2\">" if ind > base else "<li>")
+                          + "<br>".join(md_inline(x) for x in body) + "</li>" for ind, body in items)
+            out.append(f"<{tag}>{lis}</{tag}>")
+            i = j
+            continue
+        para.append(st)
+        i += 1
+    flush()
+    return '<div class="md">' + "".join(out) + "</div>"
+
+
 def render_export(cfg, topic, messages, people, when, web=None, deep=None):
     """people：[{name, color, label}]；messages 只取 ai / mod。"""
     colors = {p["name"]: p["color"] for p in people}
@@ -1241,14 +1724,19 @@ def render_export(cfg, topic, messages, people, when, web=None, deep=None):
             tags += f'<span class="tag">上網 {int(m["web"])} 次</span>'
         if m.get("deep"):
             tags += '<span class="tag">深度思考</span>'
+        stage = m.get("stage")
+        if stage:
+            tags = f'<span class="tag stg">{esc_html(PLAN_STAGE_LABEL.get(stage, stage))}</span>' + tags
         meta = f'<div class="meta"><b>{esc_html(name)}</b>{esc_html(m.get("ts", ""))}{tags}</div>'
-        bub = f'<div class="bub">{meta}<div>{fmt_html(m.get("text", ""))}</div></div>'
+        body = fmt_html(m.get("text", "")) if m["role"] == "mod" else md_html(m.get("text", ""))
+        bub = f'<div class="bub">{meta}<div>{body}</div></div>'
         if m["role"] == "mod":
             items.append(f'<div class="msg mod" style="--c:#555">{bub}</div>')
         else:
             c = colors.get(name, "#888888")
             av = f'<div class="av">{esc_html(name[:1] or "?")}</div>'
-            items.append(f'<div class="msg" style="--c:{esc_html(c)}">{av}{bub}</div>')
+            fin = " final" if stage in ("final", "revise") else ""
+            items.append(f'<div class="msg{fin}" style="--c:{esc_html(c)}">{av}{bub}</div>')
     title = f"{topic} · AI 圓桌" if topic else "AI 圓桌"
     out = EXPORT_PAGE
     for k, v in (("__TITLE__", esc_html(title)), ("__WHEN__", esc_html(when)), ("__TOPIC__", esc_html(topic or "（未命名話題）")),
@@ -1257,6 +1745,28 @@ def render_export(cfg, topic, messages, people, when, web=None, deep=None):
                  ("__PROJECT__", PROJECT_URL)):
         out = out.replace(k, v)
     return out
+
+
+def render_plan_export(cfg, topic, plan, final, when):
+    """只有定案版計畫的分享頁。"""
+    byname = {p["name"]: p for p in cfg["participants"]}
+    roles = [(plan["planner"], "規劃・定案")] + [(r, "檢查") for r in plan["reviewers"]]
+    chips = "".join(
+        f'<div class="chip" style="--c:{esc_html(byname.get(n, {}).get("color", "#888888"))}"><span class="dot"></span>'
+        f'<b>{esc_html(n)}</b><span class="sub">{esc_html(r)}</span></div>' for n, r in roles)
+    label = PLAN_STAGE_LABEL.get(final.get("stage"), "定案版")
+    how = "上網查證並檢查" if plan.get("web", True) else "檢查"
+    modes = (f"{plan['planner']} 規劃，{'、'.join(plan['reviewers'])} {how}後定案"
+             f" · {label}（{final.get('ts', '')}）")
+    req = f'<details class="req"><summary>要完成的工作</summary><div>{fmt_html(plan["request"])}</div></details>'
+    body = f'{req}<article class="doc">{md_html(final.get("text", ""))}</article>'
+    out = EXPORT_PAGE
+    for k, v in (("__TITLE__", esc_html(f"{topic} · AI 圓桌")), ("__WHEN__", esc_html(when)),
+                 ("__TOPIC__", esc_html(topic)), ("__PEOPLE__", chips), ("__MODES__", esc_html(modes)),
+                 ("__MESSAGES__", body), ("__PROJECT__", PROJECT_URL)):
+        out = out.replace(k, v)
+    return out.replace("對話內容由 AI 生成，可能有錯誤或過時的資訊，引用前請自行查證。",
+                       "計畫由 AI 規劃並經 AI 交叉檢查；引用的事實、規定和價格仍可能有誤或變動，執行前請再確認。")
 
 
 def export_name(topic, stamp):
@@ -1273,7 +1783,8 @@ def people_for(cfg, names=None):
     return out
 
 
-MD_HEAD_RE = re.compile(r"^\*\*(.+?)\*\*（(\d{1,2}:\d{2}:\d{2})(?:・上網 (\d+) 次)?）\s*$")
+MD_HEAD_RE = re.compile(r"^\*\*(.+?)\*\*（(\d{1,2}:\d{2}:\d{2})((?:・[^）]+)*)）\s*$")
+STAGE_BY_LABEL = {**{v: k for k, v in PLAN_STAGE_LABEL.items()}, "初版行程": "plan"}  # 舊版逐字稿用「初版行程」
 
 
 def export_markdown_file(cfg, path):
@@ -1288,8 +1799,13 @@ def export_markdown_file(cfg, path):
         m = MD_HEAD_RE.match(line)
         if m:
             name = m.group(1)
+            extras = (m.group(3) or "").split("・")
+            web_n = next((int(x[3:-2]) for x in extras if re.fullmatch(r"上網 \d+ 次", x)), 0)
+            stage = next((STAGE_BY_LABEL[x] for x in extras if x in STAGE_BY_LABEL), None)
             cur = {"role": "mod" if name == cfg["moderator_name"] else "ai", "speaker": name,
-                   "ts": m.group(2), "web": int(m.group(3) or 0), "text": ""}
+                   "ts": m.group(2), "web": web_n, "text": ""}
+            if stage:
+                cur["stage"] = stage
             msgs.append(cur)
             continue
         if line.startswith("> _"):          # 系統訊息不放進分享頁
@@ -1385,6 +1901,31 @@ button:disabled{opacity:.4;cursor:default}
 .tgnote{font-size:12px;color:var(--muted)}
 .mode{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
 .mode.on{color:var(--ink);border-color:var(--ink)}
+.md p{margin:.3em 0}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+.md h2,.md h3,.md h4,.md h5,.md h6{margin:.9em 0 .35em;line-height:1.4}
+.md h2{font-size:1.15em}.md h3{font-size:1.08em}.md h4{font-size:1em}.md h5,.md h6{font-size:.95em}
+.md ul,.md ol{margin:.3em 0;padding-left:1.4em}.md li.l2{margin-left:1.3em}
+.md .tbl{overflow-x:auto;margin:.5em 0}
+.md table{border-collapse:collapse;font-size:.92em;min-width:100%}
+.md th,.md td{border:1px solid var(--line);padding:4px 8px;vertical-align:top;text-align:left}
+.md th{background:#8881;font-weight:600;white-space:nowrap}
+.md blockquote{margin:.4em 0;padding:.1em .8em;border-left:3px solid var(--line);color:var(--muted)}
+.md pre{background:#8881;padding:8px 10px;border-radius:6px;overflow-x:auto;white-space:pre-wrap}
+.md hr{border:none;border-top:1px solid var(--line);margin:.8em 0}
+.stg{display:inline-block;margin-left:6px;padding:0 8px;border:1px solid var(--c);border-radius:99px;font-size:11px;color:var(--ink)}
+.msg.final .bub{border:2px solid var(--c);box-shadow:0 2px 12px #00000012}
+.msg.final .stg{background:var(--c);color:#fff}
+.tabs{gap:4px}
+.tab{border-radius:99px;padding:4px 14px;font-size:13px;color:var(--muted)}
+.tab.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 12px;flex:1 1 100%;min-height:62px;height:62px;resize:vertical}
+select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:5px 8px}
+.revs{display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:13px;color:var(--muted)}
+.steps{display:inline-flex;flex-wrap:wrap;gap:4px 6px;align-items:center}
+.step{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.step.done{color:var(--ink);border-color:var(--ink)}
+.step.running{color:#1a7f4b;border-color:#1a7f4b;font-weight:600}
+.step.failed{color:var(--warn);border-color:var(--warn)}
 #toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:9px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
 #toast.on{opacity:.95}
 </style></head><body>
@@ -1393,6 +1934,8 @@ button:disabled{opacity:.4;cursor:default}
 <div id="topicbar"><span>主題</span><span id="topic">（尚未開始）</span><span id="modes"></span><span id="meter"></span><span id="tfile"></span></div>
 <main id="log"><div class="wrap" id="wrap"><div class="empty" id="empty">在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止</div><div id="typing" hidden></div></div></main>
 <footer>
+ <div class="row tabs"><button class="tab on" id="tabChat">自由對談</button><button class="tab" id="tabPlan" title="討論怎麼完成一項工作：一位規劃、其他人檢查，最後定案">工作規劃</button></div>
+ <div id="chatPane">
  <div class="row toggles">
   <label class="tg" id="webTg" title="讓 AI 需要時上網搜尋最新資料；每則用量可能多數倍"><input type="checkbox" id="webIn">上網查資料</label>
   <label class="tg" id="deepTg" title="提高思考強度（Gemini 換成 high 版本）；回覆較慢、用量較多"><input type="checkbox" id="deepIn">深度思考</label>
@@ -1402,17 +1945,70 @@ button:disabled{opacity:.4;cursor:default}
  <div class="row"><input type="text" id="topicIn" maxlength="500" placeholder="新話題，例如：AI 代理人該不該擁有自己的錢包？">
   <label>輪數 <input type="number" id="roundsIn" min="1" max="8" value="3"></label>
   <button id="startBtn" class="primary">開始新話題</button></div>
+ </div>
+ <div id="planPane" hidden>
+ <div class="row"><textarea id="planIn" maxlength="4000" placeholder="寫下要完成的工作，目標、期限、人力、預算和限制寫得越具體越好。例如：兩週內把部門 50 人、約 2 TB 的共用檔案從 NAS 搬到雲端硬碟，不能影響日常作業，預算有限。"></textarea></div>
+ <div class="row toggles"><label>規劃 <select id="plannerIn"></select></label><span class="revs" id="revsIn"></span>
+  <label class="tg on" id="planWebTg" title="讓每一步上網查證事實、規定、工具與價格"><input type="checkbox" id="planWebIn" checked>上網查證</label>
+  <label class="tg on" id="planDeepTg" title="提高思考強度；比較慢、用量比較多"><input type="checkbox" id="planDeepIn" checked>深度思考</label>
+  <button id="planBtn" class="primary">開始規劃</button></div>
+ <div class="row"><span class="tgnote">流程：一位提出計畫 → 其他人逐一檢查、挑問題 → 規劃者依意見定案。不受圓桌的次數與 token 上限限制（各平台自己的額度仍然有效）；每一步可能要幾分鐘。</span></div>
+ </div>
  <div class="row"><input type="text" id="sayIn" maxlength="1000" placeholder="以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）">
-  <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button><button id="exportBtn" title="把這場對談存成一個獨立的 HTML 檔，可直接寄給別人或上傳">匯出分享頁</button></div>
+  <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button><button id="exportBtn" title="把這場對談存成一個獨立的 HTML 檔，可直接寄給別人或上傳">匯出分享頁</button><button id="planExportBtn" class="primary" hidden title="只匯出定案版計畫（HTML），transcripts 資料夾也會另存 Markdown">匯出定案計畫</button></div>
 </footer>
 <div id="toast"></div>
 <script>
 const TOKEN="__TOKEN__";
 const $=s=>document.querySelector(s);
 const log=$('#log'),wrap=$('#wrap'),typing=$('#typing');
-let since=0,session=null,colors={},first=true,tt;
+let since=0,session=null,colors={},first=true,tt,tab='chat',last=null,revOff=new Set(),plannerSel='';
+const STAGE={plan:'初版計畫',review:'檢查意見',final:'定案版',revise:'修改版'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=s=>esc(s).replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>').replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\n/g,'<br>');
+const MD_LINK=/\[([^\]\n]{1,300})\]\((https?:\/\/[^\s()<>]+)\)/g;
+const MD_URL=/https?:\/\/[^\s<>"'）」』】，。；、\u0000]+/g;
+const TSEP=/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
+const ULR=/^(\s*)[-*•]\s+(.*)$/,OLR=/^(\s*)(\d{1,3})[.)]\s+(.*)$/;
+function trimUrl(u){while(u&&('.,;:!?'.includes(u.slice(-1))||(u.slice(-1)===')'&&u.split('(').length<u.split(')').length)))u=u.slice(0,-1);return u}
+function mdi(text){
+  const links=[];const keep=(l,u)=>{links.push(`<a href="${esc(u)}" rel="noopener noreferrer nofollow">${esc(l)}</a>`);return '\u0000'+(links.length-1)+'\u0000'};
+  let t=String(text||'').replace(/\u0000/g,'');
+  t=t.replace(MD_LINK,(m,l,u)=>keep(l,u));
+  t=t.replace(MD_URL,m=>{const u=trimUrl(m);return keep(u,u)+m.slice(u.length)});
+  const h=esc(t).replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
+  return h.replace(/\u0000(\d+)\u0000/g,(m,i)=>links[+i]);
+}
+function cells(line){let t=line.trim();if(t.startsWith('|'))t=t.slice(1);if(t.endsWith('|'))t=t.slice(0,-1);return t.split('|').map(c=>c.trim())}
+function md(text){
+  const L=String(text||'').replace(/\r\n/g,'\n').replace(/\r/g,'\n').split('\n'),n=L.length,out=[],para=[];let i=0;
+  const flush=()=>{if(para.length){out.push('<p>'+para.map(mdi).join('<br>')+'</p>');para.length=0}};
+  while(i<n){
+    const line=L[i],st=line.trim();let m;
+    if(!st){flush();i++;continue}
+    if(st.startsWith('```')){flush();let j=i+1;const code=[];while(j<n&&!L[j].trim().startsWith('```')){code.push(L[j]);j++}
+      out.push('<pre><code>'+esc(code.join('\n'))+'</code></pre>');i=j+1;continue}
+    if((m=st.match(/^(#{1,6})\s+(.*)$/))){flush();const lv=Math.min(m[1].length+1,6);out.push(`<h${lv}>${mdi(m[2].replace(/#+$/,'').trim())}</h${lv}>`);i++;continue}
+    if(/^(-{3,}|\*{3,}|_{3,})$/.test(st)){flush();out.push('<hr>');i++;continue}
+    if(st.startsWith('|')&&i+1<n&&TSEP.test(L[i+1].trim())){flush();const head=cells(st),rows=[];let j=i+2;
+      while(j<n&&L[j].trim().startsWith('|')){rows.push(cells(L[j]));j++}
+      out.push('<div class="tbl"><table><thead><tr>'+head.map(c=>`<th>${mdi(c)}</th>`).join('')+'</tr></thead><tbody>'+
+        rows.map(r=>'<tr>'+r.map(c=>`<td>${mdi(c)}</td>`).join('')+'</tr>').join('')+'</tbody></table></div>');i=j;continue}
+    if(st.startsWith('>')){flush();const q=[];let j=i;while(j<n&&L[j].trim().startsWith('>')){q.push(L[j].trim().replace(/^>\s?/,''));j++}
+      out.push('<blockquote>'+q.map(mdi).join('<br>')+'</blockquote>');i=j;continue}
+    const mu=line.match(ULR),mo=line.match(OLR);
+    if(mu||mo){flush();const tag=mu?'ul':'ol',re=mu?ULR:OLR,items=[];let j=i;
+      while(j<n){const ln=L[j],a=ln.match(re);
+        if(a){let body=a[mu?2:3];const tm=body.match(/^\[([ xX])\]\s+(.*)$/);if(tm)body=(tm[1]!==' '?'☑ ':'☐ ')+tm[2];
+          items.push([a[1].replace(/\t/g,'    ').length,[body]]);j++}
+        else if(items.length&&ln.trim()&&(ln[0]===' '||ln[0]==='\t')&&!(ULR.test(ln)||OLR.test(ln))){items[items.length-1][1].push(ln.trim());j++}
+        else break}
+      const base=Math.min(...items.map(x=>x[0]));
+      out.push(`<${tag}>`+items.map(([ind,b])=>(ind>base?'<li class="l2">':'<li>')+b.map(mdi).join('<br>')+'</li>').join('')+`</${tag}>`);i=j;continue}
+    para.push(st);i++;
+  }
+  flush();return '<div class="md">'+out.join('')+'</div>';
+}
 const k=n=>n>=10000?Math.round(n/1000)+'k':n>=1000?(n/1000).toFixed(1)+'k':String(n);
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(tt);tt=setTimeout(()=>e.classList.remove('on'),3500)}
 async function api(path,body){
@@ -1424,27 +2020,36 @@ function node(m){
   const d=document.createElement('div');
   if(m.role==='sys'){d.className='sys';d.textContent=m.text;return d}
   const c=m.role==='mod'?'#555':(colors[m.speaker]||'#888');
-  d.className='msg '+(m.role==='mod'?'mod':'');d.style.setProperty('--c',c);
+  const fin=m.stage==='final'||m.stage==='revise';
+  d.className='msg '+(m.role==='mod'?'mod':'')+(fin?' final':'');d.style.setProperty('--c',c);
   const tok=m.tokens?` · ${m.exact?'':'≈'}${k(m.tokens)} tok`:'';
   const secs=m.secs?` · ${m.secs}s`:'';
   const webm=m.web?` · 上網 ${m.web} 次`:'';
-  const meta=`<div class="meta"><b>${esc(m.speaker)}</b>${esc(m.ts)}${tok}${secs}${webm}</div>`;
+  const stg=m.stage?`<span class="stg">${esc(STAGE[m.stage]||m.stage)}</span>`:'';
+  const meta=`<div class="meta"><b>${esc(m.speaker)}</b>${esc(m.ts)}${tok}${secs}${webm}${stg}</div>`;
   const av=`<div class="av">${esc((m.speaker||'?').slice(0,1))}</div>`;
-  const bub=`<div class="bub">${meta}<div>${fmt(m.text)}</div></div>`;
-  d.innerHTML=m.role==='mod'?bub:av+bub;return d;
+  const bub=`<div class="bub">${meta}<div>${m.role==='mod'?fmt(m.text):md(m.text)}</div></div>`;
+  d.innerHTML=m.role==='mod'?bub:av+bub;
+  d.querySelectorAll('a[href]').forEach(a=>{a.target='_blank'});return d;
 }
 function render(s){
   if(s.session!==session){session=s.session;wrap.querySelectorAll('.msg,.sys').forEach(e=>e.remove())}
   $('#demo').hidden=!s.demo;
   for(const p of s.participants)colors[p.name]=p.color;
-  const st={idle:'待命',done:'已結束',stopping:'停止中…',running:`對談中・第 ${Math.min(s.rounds_done+1,s.rounds_target)}/${s.rounds_target} 輪`}[s.status]||s.status;
+  last=s;
+  const pl=s.plan,plan=s.mode==='plan'&&pl;
+  let runTxt=`對談中・第 ${Math.min(s.rounds_done+1,s.rounds_target)}/${s.rounds_target} 輪`;
+  if(plan){const i=pl.steps.findIndex(x=>x.state==='running');runTxt=i>=0?`規劃中・第 ${i+1}/${pl.steps.length} 步：${pl.steps[i].name} ${pl.steps[i].verb}`:'規劃中'}
+  const st={idle:'待命',done:plan?(pl.finished?'已定案':'已暫停'):'已結束',stopping:'停止中…',running:runTxt}[s.status]||s.status;
   const pill=$('#status');pill.textContent=st;pill.className='pill'+(s.status==='running'?' run':'');
   $('#topic').textContent=s.topic||'（尚未開始）';
   $('#webIn').checked=!!s.web;$('#deepIn').checked=!!s.deep;
   $('#webTg').classList.toggle('on',!!s.web);$('#deepTg').classList.toggle('on',!!s.deep);
-  $('#modes').innerHTML=s.topic?`<span class="mode ${s.web?'on':''}">${s.web?'上網：開':'上網：關'}</span> <span class="mode ${s.deep?'on':''}">${s.deep?'深度思考：開':'深度思考：關'}</span>`:'';
+  if(plan){const mark={done:' ✓',running:' …',failed:' ✗',pending:''};
+    $('#modes').innerHTML='<span class="steps">'+pl.steps.map((x,i)=>`<span class="step ${x.state}">${i+1}. ${esc(x.name)} ${esc(x.verb)}${mark[x.state]||''}</span>`).join('')+'</span>'}
+  else $('#modes').innerHTML=s.topic?`<span class="mode ${s.web?'on':''}">${s.web?'上網：開':'上網：關'}</span> <span class="mode ${s.deep?'on':''}">${s.deep?'深度思考：開':'深度思考：關'}</span>`:'';
   $('#limIn').checked=!!s.unlimited;$('#limTg').classList.toggle('on',!!s.unlimited);$('#unl').hidden=!s.unlimited;
-  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:' tokens（不設上限）'):'';
+  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:(plan?' tokens（規劃模式不設上限）':' tokens（不設上限）')):'';
   const tf=$('#tfile');tf.textContent=s.transcript?`逐字稿：${s.transcript}`:'';tf.title=s.transcript||'';
   $('#people').innerHTML=s.participants.map(p=>{
     const lim=(p.max_calls&&!s.unlimited?`${p.calls}/${p.max_calls} 次`:`${p.calls} 次`)+`・≈${k(p.tokens)}`+(p.max_tokens&&!s.unlimited?`/${k(p.max_tokens)}`:'')+' tok';
@@ -1453,10 +2058,16 @@ function render(s){
   const near=log.scrollHeight-log.scrollTop-log.clientHeight<160;
   for(const m of s.messages){if(m.id<=since)continue;wrap.insertBefore(node(m),typing);since=m.id}
   $('#empty').hidden=!!s.topic;
-  if(s.current){typing.hidden=false;typing.innerHTML=`${esc(s.current)} 思考中<i></i><i></i><i></i>`}else typing.hidden=true;
+  if(s.current){typing.hidden=false;typing.innerHTML=`${esc(s.current)} ${esc(s.current_task||'思考中')}`+(s.current_task?'，可能要幾分鐘':'')+'<i></i><i></i><i></i>'}else typing.hidden=true;
   if(near||first)log.scrollTop=log.scrollHeight;
   const run=s.status==='running'||s.status==='stopping';
-  $('#startBtn').disabled=run;$('#moreBtn').disabled=run||!s.topic;$('#stopBtn').disabled=!run;$('#sayBtn').disabled=!s.topic;$('#exportBtn').disabled=!s.topic;
+  $('#startBtn').disabled=run;$('#planBtn').disabled=run;$('#stopBtn').disabled=!run;$('#sayBtn').disabled=!s.topic;$('#exportBtn').disabled=!s.topic;
+  const mb=$('#moreBtn');mb.textContent=plan?'繼續':'再聊一輪';mb.disabled=run||!s.topic||(plan&&pl.finished);
+  mb.title=plan?'從中斷的那一步接著做':'';
+  $('#planExportBtn').hidden=!(plan&&pl.final_id);
+  $('#sayIn').placeholder=plan?(pl.finished&&!run?'提出修改要求，例如：第二階段要在一週內完成（Enter 送出，規劃者會改出新版）':'補充需求（會給下一步參考；Enter 送出）'):'以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）';
+  if(first&&s.mode==='plan')setTab('plan');
+  renderPickers(s.participants);
   const ri=$('#roundsIn');ri.max=s.max_rounds;if(first)ri.value=s.default_rounds;
   first=false;
 }
@@ -1468,6 +2079,29 @@ async function poll(){
 $('#startBtn').onclick=async()=>{const t=$('#topicIn').value.trim();if(!t){toast('先輸入話題');return}
   const j=await api('/api/start',{topic:t,rounds:+$('#roundsIn').value||3,web:$('#webIn').checked,deep:$('#deepIn').checked});if(j&&!j.error)$('#topicIn').value=''};
 $('#moreBtn').onclick=()=>api('/api/more',{rounds:1});
+function setTab(t){tab=t;$('#tabChat').classList.toggle('on',t==='chat');$('#tabPlan').classList.toggle('on',t==='plan');
+  $('#chatPane').hidden=t!=='chat';$('#planPane').hidden=t!=='plan';
+  $('#empty').innerHTML=t==='plan'?'在下方寫下要完成的工作，按「開始規劃」<br>一位先提出計畫，其他人檢查、挑問題，最後定案':'在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止'}
+$('#tabChat').onclick=()=>setTab('chat');$('#tabPlan').onclick=()=>setTab('plan');
+let pickKey='';
+function renderPickers(parts){
+  const names=parts.filter(p=>p.enabled).map(p=>p.name);
+  if(!plannerSel||!names.includes(plannerSel))plannerSel=names.includes('Claude')?'Claude':(names[0]||'');
+  const key=names.join('|')+'#'+plannerSel+'#'+[...revOff].join('|');if(key===pickKey)return;pickKey=key;
+  $('#plannerIn').innerHTML=names.map(n=>`<option ${n===plannerSel?'selected':''}>${esc(n)}</option>`).join('');
+  const rv=names.filter(n=>n!==plannerSel);
+  $('#revsIn').innerHTML='檢查'+rv.map(n=>`<label class="tg ${revOff.has(n)?'':'on'}"><input type="checkbox" data-n="${esc(n)}" ${revOff.has(n)?'':'checked'}>${esc(n)}</label>`).join('');
+  $('#revsIn').querySelectorAll('input').forEach(c=>c.onchange=()=>{c.checked?revOff.delete(c.dataset.n):revOff.add(c.dataset.n);pickKey='';renderPickers(last.participants)});
+}
+$('#plannerIn').onchange=e=>{plannerSel=e.target.value;pickKey='';renderPickers(last.participants)};
+$('#planDeepIn').onchange=e=>$('#planDeepTg').classList.toggle('on',e.target.checked);
+$('#planWebIn').onchange=e=>$('#planWebTg').classList.toggle('on',e.target.checked);
+$('#planBtn').onclick=async()=>{const t=$('#planIn').value.trim();if(!t){toast('先寫下要完成的工作');return}
+  const names=last.participants.filter(p=>p.enabled).map(p=>p.name).filter(n=>n!==plannerSel&&!revOff.has(n));
+  if(!names.length){toast('至少選一位檢查者');return}
+  const j=await api('/api/plan',{request:t,planner:plannerSel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
+$('#planExportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export?final=1';document.body.appendChild(a);a.click();a.remove();
+  toast('定案計畫已下載；transcripts 資料夾裡也另存了 HTML 和 Markdown')};
 $('#webIn').onchange=e=>{$('#webTg').classList.toggle('on',e.target.checked);api('/api/options',{web:e.target.checked})};
 $('#deepIn').onchange=e=>{$('#deepTg').classList.toggle('on',e.target.checked);api('/api/options',{deep:e.target.checked})};
 $('#limIn').onchange=e=>{const on=e.target.checked;
@@ -1526,7 +2160,12 @@ class Handler(BaseHTTPRequestHandler):
             room = self.server.room
             if not room.topic:
                 return self._send(400, {"error": "還沒有對談可以匯出"})
-            name, html = room.export_html()
+            if parse_qs(u.query).get("final") == ["1"]:
+                name, html = room.export_plan_html()
+                if not html:
+                    return self._send(400, {"error": "還沒有定案版計畫"})
+            else:
+                name, html = room.export_html()
             data = html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1559,6 +2198,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/start":
             err = room.start(body.get("topic"), body.get("rounds") or room.cfg["default_rounds"],
                              body.get("web"), body.get("deep"))
+        elif path == "/api/plan":
+            reviewers = body.get("reviewers")
+            if not (isinstance(reviewers, list) and all(isinstance(x, str) for x in reviewers)):
+                reviewers = None
+            planner = body.get("planner") if isinstance(body.get("planner"), str) else None
+            req = body.get("request") if isinstance(body.get("request"), str) else ""
+            err = room.start_plan(req, planner, reviewers, body.get("deep"), body.get("web"))
         elif path == "/api/options":
             err = room.set_options(body.get("web"), body.get("deep"), body.get("unlimited"))
         elif path == "/api/more":

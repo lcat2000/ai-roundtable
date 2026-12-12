@@ -832,9 +832,10 @@ def call_mock(p, topic, last, stop_event, web=False, deep=False):
 # 工作規劃模式：討論怎麼完成一項工作。一位提出計畫 → 其他人逐一查證、挑問題 → 規劃者依意見修正後定案
 # 這個模式不受圓桌的次數／token 上限限制，也不限字數（各平台自己的額度仍然有效）。
 # --------------------------------------------------------------------------- #
-PLAN_STAGE_LABEL = {"plan": "初版計畫", "review": "檢查意見", "final": "定案版", "revise": "修改版"}
-PLAN_STAGE_DOING = {"plan": "規劃中", "review": "檢查中", "final": "定案中", "revise": "修改中"}
-PLAN_STEP_VERB = {"plan": "規劃", "review": "檢查", "final": "定案", "revise": "修改"}
+PLAN_STAGE_LABEL = {"plan": "初版計畫", "improve": "改良版", "review": "檢查意見", "final": "定案版", "revise": "修改版"}
+PLAN_STAGE_DOING = {"plan": "規劃中", "improve": "改良中", "review": "檢查中", "final": "定案中", "revise": "修改中"}
+PLAN_STEP_VERB = {"plan": "規劃", "improve": "改良", "review": "檢查", "final": "定案", "revise": "修改"}
+PLAN_STYLES = ("improve", "review")      # improve＝後面的人接手提出更好的完整版本；review＝只挑問題
 
 PLAN_FORMAT = """請提出完成這項工作的完整計畫，用 Markdown 依下列格式輸出：
 
@@ -885,10 +886,26 @@ REVIEW_FORMAT = """請檢查這份計畫，重點看：
 
 不要重寫整份計畫。"""
 
-FINAL_FORMAT = """請根據檢查意見完成「定案版」計畫：
-- 逐條判斷每個意見：正確就修正；你判斷意見不正確的，可以不採納，但要說明理由。
+IMPROVE_FORMAT = """請接手這份計畫，提出「更好的完整版本」，不要只挑毛病：
+- 保留做得好的部分；修正錯誤、遺漏和不可行的地方。
+- 主動補上更好的做法：更省時間或成本的順序、更可靠的工具或方法、更周全的風險因應。
+- 如果你認為整體方向有更好的選擇，可以大幅調整，但要說清楚理由和取捨。
+
+用 Markdown 依下列格式輸出：
+
+## 改良重點
+| 類型 | 位置 | 原本 | 改良後 | 理由 |
+類型寫「修正」（原本有錯或不可行）或「改良」（原本可行，但有更好的做法）。只列重要的項目。
+
+---
+
+接著輸出完整的改良版計畫，格式和原本相同（從「## 目標與範圍」開始，到「## 資料來源」），不要只寫差異。"""
+
+FINAL_FORMAT = """請比較你的初版和其他人提出的改良版或意見，整合最好的部分，完成「定案版」計畫：
+- 逐項判斷每個改良或意見：更好就採用；你判斷不正確或不符合需求的，可以不採用，但要說明理由。
+- 不同版本的做法有衝突時，選最符合需求和限制條件的那一個。
 - 輸出完整的定案版計畫，格式和初版相同（不要只寫差異）。
-- 最後加一節「## 修改紀錄」，列出採納與未採納的意見和理由。"""
+- 最後加一節「## 修改紀錄」，列出採用與未採用的改良或意見（註明是誰提的）和理由。"""
 
 REVISE_FORMAT = """請依照主持人的修改要求調整計畫。
 輸出完整的新版計畫，格式和目前的定案版相同（不要只寫差異），最後在「## 修改紀錄」說明這次改了什麼。"""
@@ -896,8 +913,9 @@ REVISE_FORMAT = """請依照主持人的修改要求調整計畫。
 
 def build_plan_system(cfg, p, kind, deep=False, web=True):
     role = {"plan": "規劃者，負責提出完成這項工作的完整計畫",
+            "improve": "改良者，負責接手前一版計畫並提出更好的完整版本",
             "review": "檢查者，負責找出計畫裡的問題並提出修正建議",
-            "final": "規劃者，負責根據檢查意見完成定案版計畫",
+            "final": "規劃者，負責比較各版本與意見，整合成定案版計畫",
             "revise": "規劃者，負責依照主持人的要求修改計畫"}[kind]
     s = (f"你是「{p['name']}」，在 AI 圓桌擔任{role}。今天是 {datetime.now():%Y-%m-%d}。"
          f"請用{cfg['language']}回答，使用 Markdown（標題、表格、清單）。")
@@ -915,10 +933,10 @@ def build_plan_system(cfg, p, kind, deep=False, web=True):
 
 
 def plan_parts(plan, messages):
-    """從訊息裡找出初版、檢查意見、目前的定案版，以及主持人的補充。"""
+    """從訊息裡找出初版、改良版與檢查意見、目前的定案版，以及主持人的補充。"""
     ai = [m for m in messages if m["role"] == "ai"]
     draft = next((m for m in reversed(ai) if m.get("stage") == "plan"), None)
-    reviews = [m for m in ai if m.get("stage") == "review" and draft and m["id"] > draft["id"]]
+    reviews = [m for m in ai if m.get("stage") in ("improve", "review") and draft and m["id"] > draft["id"]]
     final = next((m for m in reversed(ai) if m.get("stage") in ("final", "revise")), None)
     notes = [m for m in messages if m["role"] == "mod" and m["id"] > plan["request_id"]]
     return draft, reviews, final, notes
@@ -938,6 +956,18 @@ def build_plan_user(cfg, plan, messages, p, kind):
     if kind == "plan":
         add_notes(notes)
         out.append(PLAN_FORMAT)
+    elif kind == "improve":
+        if not draft:
+            raise RuntimeError("找不到初版計畫，無法改良")
+        latest = next((r for r in reversed(reviews) if r.get("stage") == "improve"), None) or draft
+        chain = [draft["speaker"]] + [r["speaker"] for r in reviews if r.get("stage") == "improve"]
+        if latest is draft:
+            out += [f"【{draft['speaker']} 提出的初版計畫】", draft["text"], ""]
+        else:
+            out += [f"【目前最新的版本】（依序經過 {' → '.join(chain)}，這是 {latest['speaker']} 的改良版；"
+                    "前面的「改良重點」說明了上一位改了什麼）", latest["text"], ""]
+        add_notes(notes)
+        out.append(IMPROVE_FORMAT)
     elif kind == "review":
         if not draft:
             raise RuntimeError("找不到初版計畫，無法檢查")
@@ -951,11 +981,19 @@ def build_plan_user(cfg, plan, messages, p, kind):
     elif kind == "final":
         if not draft:
             raise RuntimeError("找不到初版計畫，無法定案")
-        out += ["【你的初版計畫】", draft["text"], "", "【檢查意見】"]
-        for r in reviews:
-            out += [f"[{r['speaker']}]", r["text"], ""]
+        out += ["【你的初版計畫】", draft["text"], ""]
+        imps = [r for r in reviews if r.get("stage") == "improve"]
+        revs = [r for r in reviews if r.get("stage") == "review"]
+        if imps:
+            out.append("【其他人依序提出的改良版】（後一版是接著前一版改的）")
+            for r in imps:
+                out += [f"[{r['speaker']} 的改良版]", r["text"], ""]
+        if revs:
+            out.append("【檢查意見】")
+            for r in revs:
+                out += [f"[{r['speaker']}]", r["text"], ""]
         if not reviews:
-            out += ["（這次沒有收到檢查意見，請自己再檢查一次）", ""]
+            out += ["（這次沒有收到其他人的改良版或意見，請自己再檢查一次）", ""]
         add_notes(notes)
         out.append(FINAL_FORMAT)
     else:  # revise
@@ -980,7 +1018,8 @@ def call_mock_plan(p, kind, plan, stop_event):
                 "| 低 | 風險與因應 | 示範：可以補上回復計畫 | 加一列「失敗時怎麼退回原狀」 | |\n\n"
                 f"## 做得好的地方\n- 步驟寫得具體\n- 每一步都有完成條件\n\n（{p['name']} 的示範檢查意見）")
         return text, None, {"searches": random.choice([0, 2, 3])}
-    title = {"plan": "示範計畫（初版）", "final": "示範計畫（定案版）", "revise": "示範計畫（修改版）"}[kind]
+    title = {"plan": "示範計畫（初版）", "improve": f"示範計畫（{p['name']} 的改良版）",
+             "final": "示範計畫（定案版）", "revise": "示範計畫（修改版）"}[kind]
     text = (f"## 目標與範圍\n{req}　{title}。這是示範模式的假資料，沒有實際上網。\n\n"
             "## 執行步驟\n| 階段 | 工作項目 | 負責角色 | 需要的資源或工具 | 預估時間 | 怎樣算完成 |\n|---|---|---|---|---|---|\n"
             "| 準備 | 1. 盤點現況 | 專案負責人 | 盤點表 | 3 天 | 清單經主管確認 |\n"
@@ -991,8 +1030,12 @@ def call_mock_plan(p, kind, plan, stop_event):
             "## 風險與因應\n| 風險 | 可能性 | 影響 | 預防或因應方式 |\n|---|---|---|---|\n"
             "| 示範：關鍵人員請假 | 中 | 高 | 指定代理人 |\n\n"
             "## 需要先確認或決定的事項\n- [ ] 預算上限（找主管，第 1 週前）\n\n## 資料來源\n- https://example.com/guide")
+    if kind == "improve":
+        text = ("## 改良重點\n| 類型 | 位置 | 原本 | 改良後 | 理由 |\n|---|---|---|---|---|\n"
+                "| 修正 | 執行步驟 第 3 項 | 和第 2 項同時進行 | 第 2 項完成後才開始 | 有相依關係（示範） |\n"
+                "| 改良 | 執行步驟 第 3 項 | 一次全部導入 | 先找 5 人試行一週 | 早點發現問題，風險較低（示範） |\n\n---\n\n" + text)
     if kind in ("final", "revise"):
-        text += "\n\n## 修改紀錄\n- 採納：第 3 項往後挪一週（相依關係）\n- 採納：預留教育訓練時間\n- 未採納：回復計畫（範圍外，另案處理）"
+        text += "\n\n## 修改紀錄\n- 採用：第 3 項改成第 2 項完成後才開始（Gemini）\n- 採用：先找 5 人試行一週（ChatGPT）\n- 未採用：回復計畫（範圍外，另案處理）"
     return text, None, {"searches": random.choice([0, 3, 5])}
 
 
@@ -1093,20 +1136,20 @@ class Room:
             self._add("sys", "", f"新話題：{self.topic}　（{self.modes_text()}）")
             return self._launch(rounds)
 
-    def start_plan(self, request, planner=None, reviewers=None, deep=None, web=None):
+    def start_plan(self, request, planner=None, reviewers=None, deep=None, web=None, style=None):
         request = (request or "").strip()[:4000]
         if not request:
             return "請先寫下要完成的工作"
         people = [p for p in self.cfg["participants"] if p["enabled"]]
         names = [p["name"] for p in people]
         if len(people) < 2:
-            return "工作規劃需要至少兩位啟用的 AI（一位規劃、一位檢查）"
+            return "工作規劃需要至少兩位啟用的 AI（一位規劃，其他人接手改良或檢查）"
         planner = planner if planner in names else names[0]
         if reviewers is None:
             reviewers = [n for n in names if n != planner]
         reviewers = [n for n in dict.fromkeys(reviewers) if n in names and n != planner]
         if not reviewers:
-            return "請至少選一位檢查者"
+            return "請至少再選一位接手的 AI"
         with self.lock:
             if self.running():
                 return "正在進行中，請先按「停止」"
@@ -1116,11 +1159,13 @@ class Room:
             self.mode = "plan"
             first = re.split(r"[，,。；;！!？?]", request.splitlines()[0].strip())[0].strip()
             self.topic = f"工作規劃：{clip(first, 30)}"
-            steps = [("plan", planner)] + [("review", r) for r in reviewers] + [("final", planner)]
+            style = style if style in PLAN_STYLES else "improve"
+            steps = [("plan", planner)] + [(style, r) for r in reviewers] + [("final", planner)]
             self.plan = {"request": request, "request_id": 0, "planner": planner, "reviewers": reviewers,
                          "steps": steps, "states": ["pending"] * len(steps), "next": 0, "final_id": None,
-                         "web": True if web is None else bool(web)}
-            flow = f"{planner} 規劃 → {'、'.join(reviewers)} 檢查 → {planner} 定案"
+                         "web": True if web is None else bool(web), "style": style}
+            middle = "依序提出改良版" if style == "improve" else "檢查"
+            flow = f"{planner} 規劃 → {'、'.join(reviewers)} {middle} → {planner} 整合定案"
             self._add("sys", "", f"工作規劃開始：{flow}（{self.modes_text()}；每一步可能要幾分鐘）")
             self.plan["request_id"] = self._add("mod", self.cfg["moderator_name"], request)["id"]
             return self._launch_plan()
@@ -1303,11 +1348,11 @@ class Room:
                             pl["final_id"] = self.messages[-1]["id"]
                         continue
                     pl["states"][i] = "failed"
-                    if kind == "review":
-                        done = any(k == "review" and st == "done" for (k, _), st in zip(pl["steps"], pl["states"]))
-                        more_reviews = any(k == "review" for k, _ in pl["steps"][i + 1:])
+                    if kind in PLAN_STYLES:
+                        done = any(k in PLAN_STYLES and st == "done" for (k, _), st in zip(pl["steps"], pl["states"]))
+                        more_reviews = any(k in PLAN_STYLES for k, _ in pl["steps"][i + 1:])
                         if done or more_reviews:
-                            self._add("sys", "", f"{name} 的檢查沒有完成，先略過，繼續下一步。")
+                            self._add("sys", "", f"{name} 的「{PLAN_STEP_VERB[kind]}」沒有完成，先略過，繼續下一步。")
                             pl["next"] = i + 1
                             continue
                     ended_by = f"{name} 的「{PLAN_STEP_VERB[kind]}」沒有完成。可以按「繼續」重試這一步。"
@@ -1479,6 +1524,7 @@ class Room:
                 "mode": self.mode, "current_task": self.current_task,
                 "plan": None if not self.plan else {
                     "planner": self.plan["planner"], "reviewers": self.plan["reviewers"],
+                    "style": self.plan.get("style", "review"),
                     "steps": [{"kind": k, "name": n, "verb": PLAN_STEP_VERB[k], "state": st}
                               for (k, n), st in zip(self.plan["steps"], self.plan["states"])],
                     "finished": self.plan_finished(), "final_id": self.plan["final_id"]},
@@ -1750,13 +1796,16 @@ def render_export(cfg, topic, messages, people, when, web=None, deep=None):
 def render_plan_export(cfg, topic, plan, final, when):
     """只有定案版計畫的分享頁。"""
     byname = {p["name"]: p for p in cfg["participants"]}
-    roles = [(plan["planner"], "規劃・定案")] + [(r, "檢查") for r in plan["reviewers"]]
+    improve = plan.get("style") == "improve"
+    roles = [(plan["planner"], "規劃・定案")] + [(r, "改良" if improve else "檢查") for r in plan["reviewers"]]
     chips = "".join(
         f'<div class="chip" style="--c:{esc_html(byname.get(n, {}).get("color", "#888888"))}"><span class="dot"></span>'
         f'<b>{esc_html(n)}</b><span class="sub">{esc_html(r)}</span></div>' for n, r in roles)
     label = PLAN_STAGE_LABEL.get(final.get("stage"), "定案版")
-    how = "上網查證並檢查" if plan.get("web", True) else "檢查"
-    modes = (f"{plan['planner']} 規劃，{'、'.join(plan['reviewers'])} {how}後定案"
+    how = "依序提出改良版" if improve else "檢查"
+    if plan.get("web", True):
+        how = "上網查證並" + how
+    modes = (f"{plan['planner']} 規劃，{'、'.join(plan['reviewers'])} {how}，最後整合定案"
              f" · {label}（{final.get('ts', '')}）")
     req = f'<details class="req"><summary>要完成的工作</summary><div>{fmt_html(plan["request"])}</div></details>'
     body = f'{req}<article class="doc">{md_html(final.get("text", ""))}</article>'
@@ -1934,7 +1983,7 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
 <div id="topicbar"><span>主題</span><span id="topic">（尚未開始）</span><span id="modes"></span><span id="meter"></span><span id="tfile"></span></div>
 <main id="log"><div class="wrap" id="wrap"><div class="empty" id="empty">在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止</div><div id="typing" hidden></div></div></main>
 <footer>
- <div class="row tabs"><button class="tab on" id="tabChat">自由對談</button><button class="tab" id="tabPlan" title="討論怎麼完成一項工作：一位規劃、其他人檢查，最後定案">工作規劃</button></div>
+ <div class="row tabs"><button class="tab on" id="tabChat">自由對談</button><button class="tab" id="tabPlan" title="討論怎麼完成一項工作：一位規劃、其他人接手改良，最後整合定案">工作規劃</button></div>
  <div id="chatPane">
  <div class="row toggles">
   <label class="tg" id="webTg" title="讓 AI 需要時上網搜尋最新資料；每則用量可能多數倍"><input type="checkbox" id="webIn">上網查資料</label>
@@ -1949,10 +1998,11 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
  <div id="planPane" hidden>
  <div class="row"><textarea id="planIn" maxlength="4000" placeholder="寫下要完成的工作，目標、期限、人力、預算和限制寫得越具體越好。例如：兩週內把部門 50 人、約 2 TB 的共用檔案從 NAS 搬到雲端硬碟，不能影響日常作業，預算有限。"></textarea></div>
  <div class="row toggles"><label>規劃 <select id="plannerIn"></select></label><span class="revs" id="revsIn"></span>
+  <label title="後面的人要做什麼">做法 <select id="styleIn"><option value="improve" selected>提出更好的版本</option><option value="review">只挑問題</option></select></label>
   <label class="tg on" id="planWebTg" title="讓每一步上網查證事實、規定、工具與價格"><input type="checkbox" id="planWebIn" checked>上網查證</label>
   <label class="tg on" id="planDeepTg" title="提高思考強度；比較慢、用量比較多"><input type="checkbox" id="planDeepIn" checked>深度思考</label>
   <button id="planBtn" class="primary">開始規劃</button></div>
- <div class="row"><span class="tgnote">流程：一位提出計畫 → 其他人逐一檢查、挑問題 → 規劃者依意見定案。不受圓桌的次數與 token 上限限制（各平台自己的額度仍然有效）；每一步可能要幾分鐘。</span></div>
+ <div class="row"><span class="tgnote">流程：一位提出計畫 → 其他人依序接手，提出更好的完整版本（或只挑問題）→ 規劃者比較各版本，整合定案。不受圓桌的次數與 token 上限限制（各平台自己的額度仍然有效）；每一步可能要幾分鐘。</span></div>
  </div>
  <div class="row"><input type="text" id="sayIn" maxlength="1000" placeholder="以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）">
   <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button><button id="exportBtn" title="把這場對談存成一個獨立的 HTML 檔，可直接寄給別人或上傳">匯出分享頁</button><button id="planExportBtn" class="primary" hidden title="只匯出定案版計畫（HTML），transcripts 資料夾也會另存 Markdown">匯出定案計畫</button></div>
@@ -1963,7 +2013,7 @@ const TOKEN="__TOKEN__";
 const $=s=>document.querySelector(s);
 const log=$('#log'),wrap=$('#wrap'),typing=$('#typing');
 let since=0,session=null,colors={},first=true,tt,tab='chat',last=null,revOff=new Set(),plannerSel='';
-const STAGE={plan:'初版計畫',review:'檢查意見',final:'定案版',revise:'修改版'};
+const STAGE={plan:'初版計畫',improve:'改良版',review:'檢查意見',final:'定案版',revise:'修改版'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=s=>esc(s).replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>').replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\n/g,'<br>');
 const MD_LINK=/\[([^\]\n]{1,300})\]\((https?:\/\/[^\s()<>]+)\)/g;
@@ -2081,7 +2131,7 @@ $('#startBtn').onclick=async()=>{const t=$('#topicIn').value.trim();if(!t){toast
 $('#moreBtn').onclick=()=>api('/api/more',{rounds:1});
 function setTab(t){tab=t;$('#tabChat').classList.toggle('on',t==='chat');$('#tabPlan').classList.toggle('on',t==='plan');
   $('#chatPane').hidden=t!=='chat';$('#planPane').hidden=t!=='plan';
-  $('#empty').innerHTML=t==='plan'?'在下方寫下要完成的工作，按「開始規劃」<br>一位先提出計畫，其他人檢查、挑問題，最後定案':'在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止'}
+  $('#empty').innerHTML=t==='plan'?'在下方寫下要完成的工作，按「開始規劃」<br>一位先提出計畫，其他人依序提出更好的版本，最後整合定案':'在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止'}
 $('#tabChat').onclick=()=>setTab('chat');$('#tabPlan').onclick=()=>setTab('plan');
 let pickKey='';
 function renderPickers(parts){
@@ -2090,7 +2140,7 @@ function renderPickers(parts){
   const key=names.join('|')+'#'+plannerSel+'#'+[...revOff].join('|');if(key===pickKey)return;pickKey=key;
   $('#plannerIn').innerHTML=names.map(n=>`<option ${n===plannerSel?'selected':''}>${esc(n)}</option>`).join('');
   const rv=names.filter(n=>n!==plannerSel);
-  $('#revsIn').innerHTML='檢查'+rv.map(n=>`<label class="tg ${revOff.has(n)?'':'on'}"><input type="checkbox" data-n="${esc(n)}" ${revOff.has(n)?'':'checked'}>${esc(n)}</label>`).join('');
+  $('#revsIn').innerHTML='接手'+rv.map(n=>`<label class="tg ${revOff.has(n)?'':'on'}"><input type="checkbox" data-n="${esc(n)}" ${revOff.has(n)?'':'checked'}>${esc(n)}</label>`).join('');
   $('#revsIn').querySelectorAll('input').forEach(c=>c.onchange=()=>{c.checked?revOff.delete(c.dataset.n):revOff.add(c.dataset.n);pickKey='';renderPickers(last.participants)});
 }
 $('#plannerIn').onchange=e=>{plannerSel=e.target.value;pickKey='';renderPickers(last.participants)};
@@ -2098,8 +2148,8 @@ $('#planDeepIn').onchange=e=>$('#planDeepTg').classList.toggle('on',e.target.che
 $('#planWebIn').onchange=e=>$('#planWebTg').classList.toggle('on',e.target.checked);
 $('#planBtn').onclick=async()=>{const t=$('#planIn').value.trim();if(!t){toast('先寫下要完成的工作');return}
   const names=last.participants.filter(p=>p.enabled).map(p=>p.name).filter(n=>n!==plannerSel&&!revOff.has(n));
-  if(!names.length){toast('至少選一位檢查者');return}
-  const j=await api('/api/plan',{request:t,planner:plannerSel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
+  if(!names.length){toast('至少再選一位接手的 AI');return}
+  const j=await api('/api/plan',{request:t,planner:plannerSel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked,style:$('#styleIn').value});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
 $('#planExportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export?final=1';document.body.appendChild(a);a.click();a.remove();
   toast('定案計畫已下載；transcripts 資料夾裡也另存了 HTML 和 Markdown')};
 $('#webIn').onchange=e=>{$('#webTg').classList.toggle('on',e.target.checked);api('/api/options',{web:e.target.checked})};
@@ -2204,7 +2254,8 @@ class Handler(BaseHTTPRequestHandler):
                 reviewers = None
             planner = body.get("planner") if isinstance(body.get("planner"), str) else None
             req = body.get("request") if isinstance(body.get("request"), str) else ""
-            err = room.start_plan(req, planner, reviewers, body.get("deep"), body.get("web"))
+            style = body.get("style") if body.get("style") in PLAN_STYLES else None
+            err = room.start_plan(req, planner, reviewers, body.get("deep"), body.get("web"), style)
         elif path == "/api/options":
             err = room.set_options(body.get("web"), body.get("deep"), body.get("unlimited"))
         elif path == "/api/more":

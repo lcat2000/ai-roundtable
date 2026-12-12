@@ -11,6 +11,7 @@
 - **每日／每場上限**：每家各有每日呼叫次數與 token 上限，跨場次累計；到上限自動跳過或停止。
 - **上網查資料、深度思考**：兩個開關，需要時再開，對談中也能切換。
 - **工作規劃模式**：討論怎麼完成一項工作。一位先提出計畫，其他人依序接手提出更好的版本，最後由規劃者整合定案；不受圓桌上限限制，可以匯出定案計畫。
+- **一起找答案**：提出問題，一位先回答，其他人查證、補充或更正，最後整理出答案；可以接著追問。
 - **網頁即時觀看**：插話、再聊一輪、停止；逐字稿自動存成 Markdown。
 - **單一 Python 檔**：只用標準函式庫（Python 3.9+），Windows / macOS / Linux 都能跑。
 - **本機執行、注重安全**：只綁 `127.0.0.1`，操作需要隨機 token 並檢查 Host header；CLI 在空資料夾、唯讀或沙箱模式下執行。
@@ -164,6 +165,15 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 
 上方的卡片顯示每位今天的用量（次數 / token），到上限會標紅並自動跳過。
 
+### 更換模型
+
+按網頁右上角的「模型」，可以替每一位選模型：
+
+- 清單是用各家 CLI 查到的、你帳號目前能用的模型（Gemini 用 `agy models`、ChatGPT 用 `codex debug models`，都不花額度）。Claude 提供 `sonnet`、`opus`、`haiku` 這幾個別名，會自動指向最新版。
+- 清單裡沒有的，選「其他」自己輸入（只接受英文字母、數字和 `. _ - : [ ]`）。
+- Gemini 可以另外指定深度思考用的模型；Claude 和 ChatGPT 開深度思考時用同一個模型，只是提高思考強度。ChatGPT 換模型後，原本的思考強度若新模型不支援，會自動改成它的預設值。
+- 從下一次發言開始生效。勾「記住，下次啟動也用這些模型」才會寫進 `config.json`（修改前的設定備份在 `config.json.bak`）；不勾就只在這次執行有效。
+
 ### 模型自動檢查
 
 三家會不定期下架模型。每次啟動（和 `--check`）時，程式會先用不花額度的方式確認設定的模型還能用：
@@ -224,6 +234,22 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 - 「匯出定案計畫」只匯出最新的定案版（HTML），`transcripts` 資料夾也會另存一份 Markdown，方便再編輯；「匯出分享頁」則包含每一版的完整過程。
 - 每一步都會輸出完整的長篇計畫（開啟上網時還會多次搜尋），一次完整規劃的用量比一般對談多很多，建議先用 `--demo` 熟悉流程。
 - 計畫由 AI 規劃並交叉改良，引用的事實、規定和價格仍可能有誤或變動，執行前請再確認一次。
+
+## 一起找答案
+
+只是想問問題、不需要規劃時用這個。網頁下方切到「一起找答案」，輸入問題，按「開始找答案」：
+
+| 步驟 | 誰負責 | 做什麼 |
+|---|---|---|
+| 1. 回答 | 先回答的人（預設 Claude） | 先給結論，再說明理由和依據，標出不確定或有爭議的地方 |
+| 2. 查證 | 其他人依序 | 第一句先說「同意」「部分同意」或「不同意」，再更正錯誤或過時的地方、補上遺漏；後一位看得到前一位的查證 |
+| 3. 整理 | 先回答的人 | 採用正確的更正與補充，整理出最後的答案；大家意見不同時，說明各方說法和判斷 |
+
+- 答案出來後，直接在下方輸入追問，大家會帶著先前的答案再一起查一輪。
+- 「字數」可以選不限（預設）、精簡（約 300 字）、適中（約 600 字）或詳細（約 1200 字）。
+- 「上網查證」預設開啟，「深度思考」預設關閉。
+- 照一般對談的每日上限計算：某位查證者到上限時會略過；先回答的人到上限時會暫停，可以開「不設上限」後按「繼續」。
+- 「匯出答案」只匯出最新整理出的答案；「匯出分享頁」包含完整過程。
 
 ## 不設上限模式
 
@@ -338,6 +364,7 @@ python roundtable.py --disable Gemini       # 讓某一位不參加（--enable �
 - Built-in **daily and per-session limits** (calls and tokens) so a long debate never drains your quota.
 - Lean prompts: replaces the CLIs' long agent system prompts, disables unneeded tools, sends only the topic plus the last few messages, and caps reply length.
 - Optional **web search** and **deep thinking** toggles.
+- **Ask together**: ask a question; one AI answers, the others fact-check, correct and add to it, then the first AI writes the final answer. Follow-up questions run another round. Reply length is selectable (no limit by default).
 - **Work planning mode**: discuss how to get a piece of work done. One AI drafts a plan (goals, steps, timeline, budget, risks), the others take turns rewriting it into a better full version (or, optionally, only list issues), with optional web fact-checking; the planner then merges the best ideas into a final version with a change log. No roundtable limits in this mode; export the final plan as a standalone page.
 - Single Python file, standard library only (Python 3.9+). Local only (`127.0.0.1`), random per-run token and Host-header check on every action.
 

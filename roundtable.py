@@ -832,10 +832,17 @@ def call_mock(p, topic, last, stop_event, web=False, deep=False):
 # 工作規劃模式：討論怎麼完成一項工作。一位提出計畫 → 其他人逐一查證、挑問題 → 規劃者依意見修正後定案
 # 這個模式不受圓桌的次數／token 上限限制，也不限字數（各平台自己的額度仍然有效）。
 # --------------------------------------------------------------------------- #
-PLAN_STAGE_LABEL = {"plan": "初版計畫", "improve": "改良版", "review": "檢查意見", "final": "定案版", "revise": "修改版"}
-PLAN_STAGE_DOING = {"plan": "規劃中", "improve": "改良中", "review": "檢查中", "final": "定案中", "revise": "修改中"}
-PLAN_STEP_VERB = {"plan": "規劃", "improve": "改良", "review": "檢查", "final": "定案", "revise": "修改"}
+PLAN_STAGE_LABEL = {"plan": "初版計畫", "improve": "改良版", "review": "檢查意見", "final": "定案版", "revise": "修改版",
+                    "answer": "初步回答", "verify": "查證補充", "summary": "整理後的答案"}
+PLAN_STAGE_DOING = {"plan": "規劃中", "improve": "改良中", "review": "檢查中", "final": "定案中", "revise": "修改中",
+                    "answer": "回答中", "verify": "查證中", "summary": "整理中"}
+PLAN_STEP_VERB = {"plan": "規劃", "improve": "改良", "review": "檢查", "final": "定案", "revise": "修改",
+                  "answer": "回答", "verify": "查證", "summary": "整理"}
 PLAN_STYLES = ("improve", "review")      # improve＝後面的人接手提出更好的完整版本；review＝只挑問題
+CHECK_KINDS = ("improve", "review", "verify")   # 這幾步出錯時可以略過，交給下一位
+FINAL_KINDS = ("final", "revise", "summary")
+ASK_KINDS = ("answer", "verify", "summary")
+ASK_LENGTHS = {"none": None, "short": 300, "medium": 600, "long": 1200}   # 一起找答案：每則回覆的字數上限（none＝不限）
 
 PLAN_FORMAT = """請提出完成這項工作的完整計畫，用 Markdown 依下列格式輸出：
 
@@ -1040,6 +1047,101 @@ def call_mock_plan(p, kind, plan, stop_event):
 
 
 # --------------------------------------------------------------------------- #
+# 一起找答案：一位先回答 → 其他人查證、補充或更正 → 先回答的人整理出答案；答案出來後可以追問
+# --------------------------------------------------------------------------- #
+def build_ask_system(cfg, p, kind, deep=False, web=True):
+    role = {"answer": "先回答主持人的問題",
+            "verify": "查證前面的回答，指出錯誤、補上遺漏",
+            "summary": "整理大家的回答與查證，給出最後的答案"}[kind]
+    s = (f"你是「{p['name']}」，在 AI 圓桌和其他 AI 一起找答案，這一步由你{role}。今天是 {datetime.now():%Y-%m-%d}。"
+         f"請用{cfg['language']}回答，可以用 Markdown。")
+    if web:
+        s += "請上網查證，不要憑記憶臆測；引用資料時附上實際查到的網址。"
+    else:
+        s += "這次不能上網，請依你既有的知識作答；不確定或可能過時的地方要標明。"
+    s += "不要讀寫檔案或執行指令；只輸出要給主持人看的內容，不要寫開場白或客套話。"
+    if deep:
+        s += "回答前先仔細推敲，檢查前提、證據和可能的反例。"
+    if p.get("persona"):
+        s += f"你的角色設定：{p['persona']}。"
+    return re.sub(r'[\r\n"%]', " ", s)
+
+
+def ask_parts(plan, messages):
+    """這一輪的問題、先回答的內容、查證補充、之前整理出的答案，以及主持人的補充。"""
+    byid = {m["id"]: m for m in messages}
+    q = byid.get(plan.get("q_id"), {}).get("text") or plan["request"]
+    ai = [m for m in messages if m["role"] == "ai" and m["id"] > plan.get("q_id", 0)]
+    ans = next((m for m in reversed(ai) if m.get("stage") == "answer"), None)
+    checks = [m for m in ai if m.get("stage") == "verify" and ans and m["id"] > ans["id"]]
+    prev = [m for m in messages if m["role"] == "ai" and m.get("stage") == "summary" and m["id"] < plan.get("q_id", 0)]
+    notes = [m for m in messages if m["role"] == "mod" and m["id"] > plan.get("q_id", 0)]
+    return q, ans, checks, prev, notes
+
+
+def build_ask_user(cfg, plan, messages, kind):
+    q, ans, checks, prev, notes = ask_parts(plan, messages)
+    mod = cfg["moderator_name"]
+    limit = ASK_LENGTHS.get(plan.get("length") or "none")
+    out = []
+    if plan.get("q_id") != plan.get("request_id"):
+        out += ["【原本的問題】", plan["request"], ""]
+        if prev:
+            out += ["【先前整理出的答案】", prev[-1]["text"], ""]
+        out += ["【這次的追問】", q, ""]
+    else:
+        out += ["【問題】", q, ""]
+    if notes:
+        out.append(f"【{mod}的補充】")
+        out.extend(f"- {m['text']}" for m in notes)
+        out.append("")
+    cap = f"\n- 回覆控制在 {limit} 字以內。" if limit else ""
+    if kind == "answer":
+        out.append("請先回答這個問題：\n- 先直接給結論，再說明理由和依據。\n"
+                   "- 有不確定或有爭議的地方要說清楚。\n- 用到網路資料時附上來源網址。" + cap)
+    elif kind == "verify":
+        if not ans:
+            raise RuntimeError("找不到先回答的內容，無法查證")
+        out += [f"【{ans['speaker']} 的回答】", ans["text"], ""]
+        if checks:
+            out.append("【其他人已經提出的查證】（可以補充，或指出你認為不正確的地方）")
+            for c in checks:
+                out += [f"[{c['speaker']}]", c["text"], ""]
+        out.append("請查證上面的回答：\n- 第一句先說「同意」「部分同意」或「不同意」。\n"
+                   "- 指出錯誤或過時的地方並更正，補上重要但遺漏的資訊；沒問題的部分不用重複。\n"
+                   "- 附上依據或來源網址。" + cap)
+    else:  # summary
+        if not ans:
+            raise RuntimeError("找不到先回答的內容，無法整理")
+        out += ["【你的初步回答】", ans["text"], ""]
+        if checks:
+            out.append("【其他人的查證與補充】")
+            for c in checks:
+                out += [f"[{c['speaker']}]", c["text"], ""]
+        else:
+            out += ["（這次沒有收到其他人的查證，請自己再檢查一次）", ""]
+        out.append("請整理出最後的答案：\n- 先給結論，再列出重點。\n"
+                   "- 採用正確的更正與補充；大家意見不同時，說明各方的說法和你的判斷。\n"
+                   "- 有引用資料的話，最後列出「## 來源」。" + cap)
+    return "\n".join(out)
+
+
+def call_mock_ask(p, kind, stop_event):
+    stop_event.wait(random.uniform(0.8, 1.6))
+    if kind == "answer":
+        text = ("**結論（示範）**：大致上可以，但要看條件。\n\n- 理由一：示範說明\n- 理由二：示範說明\n\n"
+                "來源：https://example.com/a")
+    elif kind == "verify":
+        text = random.choice(["部分同意。", "同意。", "不同意。"]) + (
+            "理由二的數字已經過時，2026 年的新規定改成 30 天（示範）。另外補充一點：要先確認適用範圍。"
+            "\n\n來源：https://example.com/b")
+    else:
+        text = ("## 結論\n大致上可以，但期限是 30 天（示範）。\n\n## 重點\n- 理由一（大家同意）\n"
+                "- 理由二：已依查證更正為 30 天\n- 補充：先確認適用範圍\n\n## 來源\n- https://example.com/a\n- https://example.com/b")
+    return text + f"\n\n（{p['name']} 的示範內容，沒有實際上網）", None, {"searches": random.choice([0, 1, 2])}
+
+
+# --------------------------------------------------------------------------- #
 # 聊天室
 # --------------------------------------------------------------------------- #
 class Room:
@@ -1113,8 +1215,12 @@ class Room:
         return self.thread is not None and self.thread.is_alive()
 
     def modes_text(self):
-        if self.mode == "plan":
+        if self.mode in ("plan", "ask"):
             web = self.plan.get("web", True) if self.plan else True
+            if self.mode == "ask":
+                n = ASK_LENGTHS.get(self.plan.get("length") or "none") if self.plan else None
+                return ("一起找答案" + ("・上網查證" if web else "・不上網") + ("・深度思考" if self.deep else "")
+                        + (f"・每則約 {n} 字內" if n else "・不限字數") + ("・不設上限" if self.unlimited else ""))
             return ("工作規劃" + ("・上網查證" if web else "・不上網") + ("・深度思考" if self.deep else "")
                     + "・不受圓桌上限限制")
         on = [x for x, v in (("上網查資料", self.web), ("深度思考", self.deep), ("不設上限", self.unlimited)) if v]
@@ -1170,6 +1276,45 @@ class Room:
             self.plan["request_id"] = self._add("mod", self.cfg["moderator_name"], request)["id"]
             return self._launch_plan()
 
+    def start_ask(self, question, answerer=None, helpers=None, deep=None, web=None, length=None):
+        question = (question or "").strip()[:4000]
+        if not question:
+            return "請先輸入問題"
+        people = [p for p in self.cfg["participants"] if p["enabled"]]
+        names = [p["name"] for p in people]
+        if len(people) < 2:
+            return "一起找答案需要至少兩位啟用的 AI"
+        answerer = answerer if answerer in names else names[0]
+        if helpers is None:
+            helpers = [n for n in names if n != answerer]
+        helpers = [n for n in dict.fromkeys(helpers) if n in names and n != answerer]
+        if not helpers:
+            return "請至少再選一位一起查證的 AI"
+        length = length if length in ASK_LENGTHS else "none"
+        with self.lock:
+            if self.running():
+                return "正在進行中，請先按「停止」"
+            if deep is not None:
+                self.deep = bool(deep)
+            self._reset()
+            self.mode = "ask"
+            first = re.split(r"[，,。；;！!？?]", question.splitlines()[0].strip())[0].strip()
+            self.topic = f"一起找答案：{clip(first, 30)}"
+            steps = self._ask_cycle(answerer, helpers)
+            self.plan = {"flow": "ask", "request": question, "request_id": 0, "q_id": 0, "planner": answerer,
+                         "reviewers": helpers, "steps": steps, "states": ["pending"] * len(steps), "next": 0,
+                         "final_id": None, "web": True if web is None else bool(web), "style": "verify",
+                         "length": length}
+            self._add("sys", "", f"一起找答案：{answerer} 先回答 → {'、'.join(helpers)} 查證補充 → {answerer} 整理答案"
+                                 f"（{self.modes_text()}）")
+            qid = self._add("mod", self.cfg["moderator_name"], question)["id"]
+            self.plan["request_id"] = self.plan["q_id"] = qid
+            return self._launch_plan()
+
+    @staticmethod
+    def _ask_cycle(answerer, helpers):
+        return [("answer", answerer)] + [("verify", h) for h in helpers] + [("summary", answerer)]
+
     def plan_finished(self):
         return bool(self.plan) and self.plan["next"] >= len(self.plan["steps"])
 
@@ -1182,6 +1327,55 @@ class Room:
         self.thread = threading.Thread(target=self._run_plan, daemon=True)
         self.thread.start()
         return None
+
+    def model_info(self, name, refresh=False):
+        p = next((q for q in self.cfg["participants"] if q["name"] == name), None)
+        if p is None:
+            return {"error": "找不到這位成員"}
+        if p["backend"] == "api":
+            opts, note = [], "API 模式：請在「其他」輸入模型名稱。"
+        else:
+            opts, note, _ = model_options(p, refresh)
+        return {"name": p["name"], "provider": p["provider"], "backend": p["backend"],
+                "model": p.get(model_field(p)) or "", "deep_model": p.get("deep_model") or "",
+                "has_deep_model": p["provider"] == "antigravity" and p["backend"] != "api",
+                "options": opts, "note": note}
+
+    def set_model(self, name, model, deep_model=None, remember=False):
+        """換模型：立刻生效（從下一次發言開始）；remember=True 時也寫回 config.json。回傳 (錯誤, 結果說明)。"""
+        p = next((q for q in self.cfg["participants"] if q["name"] == name), None)
+        if p is None:
+            return "找不到這位成員", None
+        model = (model or "").strip()
+        if not model:
+            return f"{name}：請選一個模型", None
+        for m in (model, deep_model or ""):
+            if m and not MODEL_NAME_RE.match(m):
+                return f"{name}：模型名稱只能用英文字母、數字和 . _ - : [ ]", None
+        ch = {model_field(p): model}
+        if deep_model is not None and p["provider"] == "antigravity" and p["backend"] != "api":
+            ch["deep_model"] = deep_model.strip()
+        notes = []
+        if p["provider"] == "openai" and p["backend"] != "api":     # 新模型不支援原本的思考強度時，改成它的預設值
+            _, _, cat = model_options(p)
+            m = cat.get(model) or {}
+            levels = [x.get("effort") for x in m.get("supported_reasoning_levels") or [] if isinstance(x, dict)]
+            for k, prefer in (("effort", m.get("default_reasoning_level")), ("deep_effort", "high")):
+                v = p.get(k)
+                if levels and v and v not in levels:
+                    ch[k] = prefer if prefer in levels else levels[0]
+                    notes.append(f"{k} 改成 {ch[k]}（新模型不支援 {v}）")
+        changed = {k: v for k, v in ch.items() if p.get(k) != v}
+        with self.lock:
+            p.update(ch)
+            if changed and self.topic:
+                desc = model + (f"，深度思考用 {ch['deep_model'] or model}" if "deep_model" in changed else "")
+                self._add("sys", "", f"{name} 改用 {desc}（從下一次發言開始）")
+        saved = save_participant_changes(self.cfg.get("_config_path", "config.json"), {name: ch}) if remember else False
+        if remember and not saved:
+            notes.append("沒辦法寫進 config.json（檔案不存在、格式錯誤或裡面沒有這位成員），只在這次執行有效")
+        what = "已記住，下次啟動也會用" if saved else ("這次執行有效" if changed else "沒有變更")
+        return None, f"{name}：{model}（{what}）" + ("；" + "；".join(notes) if notes else "")
 
     def set_options(self, web=None, deep=None, unlimited=None):
         with self.lock:
@@ -1216,9 +1410,10 @@ class Room:
                 return "正在對談中"
             if not self.topic:
                 return "請先開始一個話題"
-            if self.mode == "plan":
+            if self.mode in ("plan", "ask"):
                 if self.plan_finished():
-                    return "已經定案了；想調整的話，在下方輸入修改要求"
+                    return ("已經有答案了；想追問的話，在下方輸入問題" if self.mode == "ask"
+                            else "已經定案了；想調整的話，在下方輸入修改要求")
                 self._add("sys", "", "從中斷的那一步繼續。")
                 return self._launch_plan()
             return self._launch(rounds)
@@ -1230,9 +1425,16 @@ class Room:
         with self.lock:
             if not self.topic:
                 return "請先開始一個話題"
-            self._add("mod", self.cfg["moderator_name"], text)
+            msg = self._add("mod", self.cfg["moderator_name"], text)
             if self.running():
                 return None
+            if self.mode == "ask":
+                if self.plan_finished():      # 追問：大家再一起查一輪
+                    cyc = self._ask_cycle(self.plan["planner"], self.plan["reviewers"])
+                    self.plan["steps"] += cyc
+                    self.plan["states"] += ["pending"] * len(cyc)
+                    self.plan["q_id"] = msg["id"]
+                return self._launch_plan()
             if self.mode == "plan":
                 if self.plan_finished():      # 定案後的修改要求：規劃者改出新版
                     self.plan["steps"].append(("revise", self.plan["planner"]))
@@ -1334,6 +1536,17 @@ class Room:
                 if p is None:
                     ended_by = f"{name} 沒有啟用，無法進行「{PLAN_STEP_VERB[kind]}」。"
                     break
+                if self.mode == "ask" and not self.unlimited:      # 一起找答案照一般對談的每日上限
+                    why = block_reason(p, self.usage)
+                    if why:
+                        with self.lock:
+                            pl["states"][i] = "failed"
+                            if kind == "verify" and any(k == "summary" for k, _ in pl["steps"][i + 1:]):
+                                self._add("sys", "", f"{name}：{why}，這次先略過。")
+                                pl["next"] = i + 1
+                                continue
+                        ended_by = f"{name}：{why}。可以開「不設上限」後按「繼續」。"
+                        break
                 with self.lock:
                     pl["states"][i] = "running"
                 ok = self._turn(p, people, task=kind)
@@ -1344,13 +1557,13 @@ class Room:
                     if ok:
                         pl["states"][i] = "done"
                         pl["next"] = i + 1
-                        if kind in ("final", "revise"):
+                        if kind in FINAL_KINDS:
                             pl["final_id"] = self.messages[-1]["id"]
                         continue
                     pl["states"][i] = "failed"
-                    if kind in PLAN_STYLES:
-                        done = any(k in PLAN_STYLES and st == "done" for (k, _), st in zip(pl["steps"], pl["states"]))
-                        more_reviews = any(k in PLAN_STYLES for k, _ in pl["steps"][i + 1:])
+                    if kind in CHECK_KINDS:
+                        done = any(k in CHECK_KINDS and st == "done" for (k, _), st in zip(pl["steps"], pl["states"]))
+                        more_reviews = any(k in CHECK_KINDS for k, _ in pl["steps"][i + 1:])
                         if done or more_reviews:
                             self._add("sys", "", f"{name} 的「{PLAN_STEP_VERB[kind]}」沒有完成，先略過，繼續下一步。")
                             pl["next"] = i + 1
@@ -1367,6 +1580,8 @@ class Room:
                     self._add("sys", "", ended_by)
                 elif self.stop_event.is_set():
                     self._add("sys", "", "已停止。按「繼續」可以從這一步接著做。")
+                elif self.plan_finished() and self.mode == "ask":
+                    self._add("sys", "", "已整理出答案 ✓ 想追問的話，在下方輸入問題，大家會再一起查一輪。")
                 elif self.plan_finished():
                     self._add("sys", "", "已定案 ✓ 可以按「匯出定案計畫」下載。想調整的話，在下方輸入修改要求，"
                                          f"{pl['planner']} 會改出新版。")
@@ -1381,8 +1596,12 @@ class Room:
                 web = self.plan.get("web", True)
                 self.current_task = PLAN_STAGE_DOING[task] + ("（上網查證中）" if web else "")
                 try:
-                    system = build_plan_system(cfg, p, task, deep, web)
-                    user = build_plan_user(cfg, self.plan, self.messages, p, task)
+                    if task in ASK_KINDS:
+                        system = build_ask_system(cfg, p, task, deep, web)
+                        user = build_ask_user(cfg, self.plan, self.messages, task)
+                    else:
+                        system = build_plan_system(cfg, p, task, deep, web)
+                        user = build_plan_user(cfg, self.plan, self.messages, p, task)
                 except RuntimeError as e:
                     self.current = self.current_task = None
                     self._add("sys", "", f"{p['name']} 無法開始：{e}")
@@ -1392,7 +1611,9 @@ class Room:
                 system = build_system(cfg, p, others, self.web, self.deep)
                 user = build_user(cfg, self.topic, self.messages, p)
             last = next((m["speaker"] for m in reversed(self.messages) if m["role"] == "ai"), None)
-        if task:
+        if task in ASK_KINDS:
+            timeout = cfg.get("extended_timeout_seconds", 480) if (web or deep) else cfg["timeout_seconds"]
+        elif task:
             timeout = cfg.get("plan_timeout_seconds", 1200)
         else:
             timeout = cfg.get("extended_timeout_seconds", 480) if (web or deep) else cfg["timeout_seconds"]
@@ -1401,7 +1622,9 @@ class Room:
             err, text, tokens, info = None, "", None, {}
             try:
                 if p["backend"] == "mock":
-                    if task:
+                    if task in ASK_KINDS:
+                        text, tokens, info = call_mock_ask(p, task, self.stop_event)
+                    elif task:
                         text, tokens, info = call_mock_plan(p, task, self.plan, self.stop_event)
                     else:
                         text, tokens, info = call_mock(p, self.topic, last, self.stop_event, web, deep)
@@ -1481,10 +1704,11 @@ class Room:
             return None, None
         when = datetime.now().strftime("%Y-%m-%d %H:%M")
         html = render_plan_export(self.cfg, topic, plan, final, when)
-        name = export_name(topic, started[:13]).replace(".html", "_定案.html")
+        suffix = "_答案" if plan.get("flow") == "ask" else "_定案"
+        name = export_name(topic, started[:13]).replace(".html", suffix + ".html")
         if transcript is not None:
             try:
-                base = transcript.with_name(transcript.stem + "_定案")
+                base = transcript.with_name(transcript.stem + suffix)
                 base.with_suffix(".html").write_text(html, "utf-8")
                 base.with_suffix(".md").write_text(f"# {topic}\n\n{final['text']}\n", "utf-8")
             except OSError:
@@ -1501,8 +1725,7 @@ class Room:
                 model = p["api_model"] if p["backend"] == "api" else (p["model"] or "預設模型")
                 if self.deep and p["backend"] == "cli" and p.get("deep_model"):
                     model = p["deep_model"]
-                if p["backend"] != "mock":
-                    label += f" · {model}"
+                label += f" · {model}"
                 parts.append({
                     "name": p["name"], "color": p["color"], "label": label,
                     "enabled": p["enabled"],
@@ -1518,13 +1741,14 @@ class Room:
                 "max_rounds": 99 if self.unlimited else self.cfg["max_rounds_per_session"],
                 "default_rounds": self.cfg["default_rounds"],
                 "session_tokens": self.session_tokens,
-                "session_max_tokens": 0 if self.mode == "plan" else self.session_cap(),
+                "session_max_tokens": 0 if self.mode in ("plan", "ask") else self.session_cap(),
                 "web": self.web, "deep": self.deep, "unlimited": self.unlimited,
                 "demo": self.demo, "participants": parts,
                 "mode": self.mode, "current_task": self.current_task,
                 "plan": None if not self.plan else {
                     "planner": self.plan["planner"], "reviewers": self.plan["reviewers"],
-                    "style": self.plan.get("style", "review"),
+                    "style": self.plan.get("style", "review"), "flow": self.plan.get("flow", "plan"),
+                    "length": self.plan.get("length"),
                     "steps": [{"kind": k, "name": n, "verb": PLAN_STEP_VERB[k], "state": st}
                               for (k, n), st in zip(self.plan["steps"], self.plan["states"])],
                     "finished": self.plan_finished(), "final_id": self.plan["final_id"]},
@@ -1781,7 +2005,7 @@ def render_export(cfg, topic, messages, people, when, web=None, deep=None):
         else:
             c = colors.get(name, "#888888")
             av = f'<div class="av">{esc_html(name[:1] or "?")}</div>'
-            fin = " final" if stage in ("final", "revise") else ""
+            fin = " final" if stage in FINAL_KINDS else ""
             items.append(f'<div class="msg{fin}" style="--c:{esc_html(c)}">{av}{bub}</div>')
     title = f"{topic} · AI 圓桌" if topic else "AI 圓桌"
     out = EXPORT_PAGE
@@ -1797,7 +2021,11 @@ def render_plan_export(cfg, topic, plan, final, when):
     """只有定案版計畫的分享頁。"""
     byname = {p["name"]: p for p in cfg["participants"]}
     improve = plan.get("style") == "improve"
-    roles = [(plan["planner"], "規劃・定案")] + [(r, "改良" if improve else "檢查") for r in plan["reviewers"]]
+    ask = plan.get("flow") == "ask"
+    if ask:
+        roles = [(plan["planner"], "回答・整理")] + [(r, "查證") for r in plan["reviewers"]]
+    else:
+        roles = [(plan["planner"], "規劃・定案")] + [(r, "改良" if improve else "檢查") for r in plan["reviewers"]]
     chips = "".join(
         f'<div class="chip" style="--c:{esc_html(byname.get(n, {}).get("color", "#888888"))}"><span class="dot"></span>'
         f'<b>{esc_html(n)}</b><span class="sub">{esc_html(r)}</span></div>' for n, r in roles)
@@ -1805,9 +2033,15 @@ def render_plan_export(cfg, topic, plan, final, when):
     how = "依序提出改良版" if improve else "檢查"
     if plan.get("web", True):
         how = "上網查證並" + how
-    modes = (f"{plan['planner']} 規劃，{'、'.join(plan['reviewers'])} {how}，最後整合定案"
-             f" · {label}（{final.get('ts', '')}）")
-    req = f'<details class="req"><summary>要完成的工作</summary><div>{fmt_html(plan["request"])}</div></details>'
+    if ask:
+        how = ("上網" if plan.get("web", True) else "") + "查證補充"
+        modes = (f"{plan['planner']} 先回答，{'、'.join(plan['reviewers'])} {how}，最後由 {plan['planner']} 整理"
+                 f" · {label}（{final.get('ts', '')}）")
+    else:
+        modes = (f"{plan['planner']} 規劃，{'、'.join(plan['reviewers'])} {how}，最後整合定案"
+                 f" · {label}（{final.get('ts', '')}）")
+    req = (f'<details class="req"><summary>{"問題" if ask else "要完成的工作"}</summary>'
+           f'<div>{fmt_html(plan["request"])}</div></details>')
     body = f'{req}<article class="doc">{md_html(final.get("text", ""))}</article>'
     out = EXPORT_PAGE
     for k, v in (("__TITLE__", esc_html(f"{topic} · AI 圓桌")), ("__WHEN__", esc_html(when)),
@@ -1815,6 +2049,7 @@ def render_plan_export(cfg, topic, plan, final, when):
                  ("__MESSAGES__", body), ("__PROJECT__", PROJECT_URL)):
         out = out.replace(k, v)
     return out.replace("對話內容由 AI 生成，可能有錯誤或過時的資訊，引用前請自行查證。",
+                       "答案由 AI 回答並經 AI 交叉查證，仍可能有錯誤或過時的資訊，引用前請再確認。" if ask else
                        "計畫由 AI 規劃並經 AI 交叉檢查；引用的事實、規定和價格仍可能有誤或變動，執行前請再確認。")
 
 
@@ -1975,15 +2210,42 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
 .step.done{color:var(--ink);border-color:var(--ink)}
 .step.running{color:#1a7f4b;border-color:#1a7f4b;font-weight:600}
 .step.failed{color:var(--warn);border-color:var(--warn)}
-#toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:9px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
+.hbtn{font-size:13px;padding:3px 12px;border-radius:99px}
+.modal{position:fixed;inset:0;background:#0006;display:flex;align-items:flex-start;justify-content:center;padding:6vh 16px;z-index:50;overflow:auto}
+.modal[hidden]{display:none}
+.card{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:14px;max-width:680px;width:100%;padding:18px 20px;box-shadow:0 10px 40px #0003}
+.card h3{margin:0 0 4px;font-size:17px}
+.mhint{margin:0 0 12px;font-size:12.5px;color:var(--muted)}
+.mrow{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
+.mname{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.mname .dot{width:10px;height:10px;border-radius:50%;background:var(--c)}
+.mnote{font-size:12px;color:var(--muted);margin-left:auto;text-align:right}
+.mline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0;font-size:13px}
+.mline[hidden]{display:none}
+.mline>span{width:5.5em;color:var(--muted)}
+.mline select{flex:1 1 260px;min-width:0;max-width:100%}
+.mline input{flex:1 1 200px;font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:5px 8px}
+.mfoot{font-size:12px;color:var(--muted);margin-top:2px}
+.mdesc{font-size:12px;color:var(--muted);margin:0 0 6px 6.1em;min-height:1em}
+.mdesc[hidden],.mfoot[hidden]{display:none}
+.rem{display:flex;gap:8px;align-items:flex-start;font-size:13px;margin:6px 2px 14px;line-height:1.5}
+.acts{display:flex;gap:8px;align-items:center}.acts .sp{flex:1}
+#toast{position:fixed;z-index:60;max-width:90vw;left:50%;bottom:120px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:9px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
 #toast.on{opacity:.95}
 </style></head><body>
-<header><div class="brand">AI 圓桌</div><span id="demo" class="badge" hidden>示範模式・零 token</span><span id="unl" class="badge warn" hidden>不設上限</span><span id="status" class="pill">連線中…</span></header>
+<header><div class="brand">AI 圓桌</div><span id="demo" class="badge" hidden>示範模式・零 token</span><span id="unl" class="badge warn" hidden>不設上限</span><span id="status" class="pill">連線中…</span><button id="modelBtn" class="hbtn" title="更換 Claude、Gemini、ChatGPT 的模型">模型</button></header>
+<div id="mdl" class="modal" hidden><div class="card" role="dialog" aria-labelledby="mdlTitle">
+ <h3 id="mdlTitle">更換模型</h3>
+ <p class="mhint">從下一次發言開始生效。清單是用各家 CLI 查到的、你帳號目前能用的模型（不花額度）。</p>
+ <div id="mdlRows"></div>
+ <label class="rem"><input type="checkbox" id="mdlRemember">記住，下次啟動也用這些模型（寫入 config.json，修改前的設定備份在 config.json.bak）</label>
+ <div class="acts"><button id="mdlRefresh" title="重新向各家 CLI 查詢清單">重新整理清單</button><span class="sp"></span><button id="mdlCancel">取消</button><button id="mdlApply" class="primary">套用</button></div>
+</div></div>
 <section id="people"></section>
 <div id="topicbar"><span>主題</span><span id="topic">（尚未開始）</span><span id="modes"></span><span id="meter"></span><span id="tfile"></span></div>
 <main id="log"><div class="wrap" id="wrap"><div class="empty" id="empty">在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止</div><div id="typing" hidden></div></div></main>
 <footer>
- <div class="row tabs"><button class="tab on" id="tabChat">自由對談</button><button class="tab" id="tabPlan" title="討論怎麼完成一項工作：一位規劃、其他人接手改良，最後整合定案">工作規劃</button></div>
+ <div class="row tabs"><button class="tab on" id="tabChat">自由對談</button><button class="tab" id="tabPlan" title="討論怎麼完成一項工作：一位規劃、其他人接手改良，最後整合定案">工作規劃</button><button class="tab" id="tabAsk" title="提出問題：一位先回答，其他人查證補充，最後整理出答案">一起找答案</button></div>
  <div id="chatPane">
  <div class="row toggles">
   <label class="tg" id="webTg" title="讓 AI 需要時上網搜尋最新資料；每則用量可能多數倍"><input type="checkbox" id="webIn">上網查資料</label>
@@ -2004,6 +2266,15 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
   <button id="planBtn" class="primary">開始規劃</button></div>
  <div class="row"><span class="tgnote">流程：一位提出計畫 → 其他人依序接手，提出更好的完整版本（或只挑問題）→ 規劃者比較各版本，整合定案。不受圓桌的次數與 token 上限限制（各平台自己的額度仍然有效）；每一步可能要幾分鐘。</span></div>
  </div>
+ <div id="askPane" hidden>
+ <div class="row"><textarea id="askIn" maxlength="4000" placeholder="輸入想問的問題，例如：台灣的勞工一年有幾天特休？年資未滿一年怎麼算？"></textarea></div>
+ <div class="row toggles"><label>先回答 <select id="askerIn"></select></label><span class="revs" id="helpersIn"></span>
+  <label title="每則回覆的字數">字數 <select id="askLenIn"><option value="none" selected>不限</option><option value="short">精簡（約 300 字）</option><option value="medium">適中（約 600 字）</option><option value="long">詳細（約 1200 字）</option></select></label>
+  <label class="tg on" id="askWebTg" title="讓每一步上網查證"><input type="checkbox" id="askWebIn" checked>上網查證</label>
+  <label class="tg" id="askDeepTg" title="提高思考強度；比較慢、用量比較多"><input type="checkbox" id="askDeepIn">深度思考</label>
+  <button id="askBtn" class="primary">開始找答案</button></div>
+ <div class="row"><span class="tgnote">流程：一位先回答 → 其他人查證、補充或更正 → 先回答的人整理出答案；答案出來後可以直接追問。照一般對談的每日上限計算。</span></div>
+ </div>
  <div class="row"><input type="text" id="sayIn" maxlength="1000" placeholder="以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）">
   <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button><button id="exportBtn" title="把這場對談存成一個獨立的 HTML 檔，可直接寄給別人或上傳">匯出分享頁</button><button id="planExportBtn" class="primary" hidden title="只匯出定案版計畫（HTML），transcripts 資料夾也會另存 Markdown">匯出定案計畫</button></div>
 </footer>
@@ -2012,8 +2283,8 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
 const TOKEN="__TOKEN__";
 const $=s=>document.querySelector(s);
 const log=$('#log'),wrap=$('#wrap'),typing=$('#typing');
-let since=0,session=null,colors={},first=true,tt,tab='chat',last=null,revOff=new Set(),plannerSel='';
-const STAGE={plan:'初版計畫',improve:'改良版',review:'檢查意見',final:'定案版',revise:'修改版'};
+let since=0,session=null,colors={},first=true,tt,tab='chat',last=null;
+const STAGE={plan:'初版計畫',improve:'改良版',review:'檢查意見',final:'定案版',revise:'修改版',answer:'初步回答',verify:'查證補充',summary:'整理後的答案'};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=s=>esc(s).replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>').replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\n/g,'<br>');
 const MD_LINK=/\[([^\]\n]{1,300})\]\((https?:\/\/[^\s()<>]+)\)/g;
@@ -2060,7 +2331,7 @@ function md(text){
   flush();return '<div class="md">'+out.join('')+'</div>';
 }
 const k=n=>n>=10000?Math.round(n/1000)+'k':n>=1000?(n/1000).toFixed(1)+'k':String(n);
-function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(tt);tt=setTimeout(()=>e.classList.remove('on'),3500)}
+function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(tt);tt=setTimeout(()=>e.classList.remove('on'),Math.max(3500,t.length*90))}
 async function api(path,body){
   try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-RT-Token':TOKEN},body:JSON.stringify(body||{})});
     const j=await r.json().catch(()=>({}));if(!r.ok||j.error)toast(j.error||('HTTP '+r.status));return j;}
@@ -2070,7 +2341,7 @@ function node(m){
   const d=document.createElement('div');
   if(m.role==='sys'){d.className='sys';d.textContent=m.text;return d}
   const c=m.role==='mod'?'#555':(colors[m.speaker]||'#888');
-  const fin=m.stage==='final'||m.stage==='revise';
+  const fin=m.stage==='final'||m.stage==='revise'||m.stage==='summary';
   d.className='msg '+(m.role==='mod'?'mod':'')+(fin?' final':'');d.style.setProperty('--c',c);
   const tok=m.tokens?` · ${m.exact?'':'≈'}${k(m.tokens)} tok`:'';
   const secs=m.secs?` · ${m.secs}s`:'';
@@ -2087,19 +2358,20 @@ function render(s){
   $('#demo').hidden=!s.demo;
   for(const p of s.participants)colors[p.name]=p.color;
   last=s;
-  const pl=s.plan,plan=s.mode==='plan'&&pl;
+  const pl=s.plan,plan=(s.mode==='plan'||s.mode==='ask')&&pl,ask=s.mode==='ask'&&pl;
   let runTxt=`對談中・第 ${Math.min(s.rounds_done+1,s.rounds_target)}/${s.rounds_target} 輪`;
-  if(plan){const i=pl.steps.findIndex(x=>x.state==='running');runTxt=i>=0?`規劃中・第 ${i+1}/${pl.steps.length} 步：${pl.steps[i].name} ${pl.steps[i].verb}`:'規劃中'}
-  const st={idle:'待命',done:plan?(pl.finished?'已定案':'已暫停'):'已結束',stopping:'停止中…',running:runTxt}[s.status]||s.status;
+  const base=ask?Math.max(0,pl.steps.map(x=>x.kind).lastIndexOf('answer')):0,vis=plan?pl.steps.slice(base):[];
+  if(plan){const i=vis.findIndex(x=>x.state==='running'),w=ask?'找答案中':'規劃中';runTxt=i>=0?`${w}・第 ${i+1}/${vis.length} 步：${vis[i].name} ${vis[i].verb}`:w}
+  const st={idle:'待命',done:plan?(pl.finished?(ask?'已有答案':'已定案'):'已暫停'):'已結束',stopping:'停止中…',running:runTxt}[s.status]||s.status;
   const pill=$('#status');pill.textContent=st;pill.className='pill'+(s.status==='running'?' run':'');
   $('#topic').textContent=s.topic||'（尚未開始）';
   $('#webIn').checked=!!s.web;$('#deepIn').checked=!!s.deep;
   $('#webTg').classList.toggle('on',!!s.web);$('#deepTg').classList.toggle('on',!!s.deep);
   if(plan){const mark={done:' ✓',running:' …',failed:' ✗',pending:''};
-    $('#modes').innerHTML='<span class="steps">'+pl.steps.map((x,i)=>`<span class="step ${x.state}">${i+1}. ${esc(x.name)} ${esc(x.verb)}${mark[x.state]||''}</span>`).join('')+'</span>'}
+    $('#modes').innerHTML='<span class="steps">'+vis.map((x,i)=>`<span class="step ${x.state}">${i+1}. ${esc(x.name)} ${esc(x.verb)}${mark[x.state]||''}</span>`).join('')+'</span>'}
   else $('#modes').innerHTML=s.topic?`<span class="mode ${s.web?'on':''}">${s.web?'上網：開':'上網：關'}</span> <span class="mode ${s.deep?'on':''}">${s.deep?'深度思考：開':'深度思考：關'}</span>`:'';
   $('#limIn').checked=!!s.unlimited;$('#limTg').classList.toggle('on',!!s.unlimited);$('#unl').hidden=!s.unlimited;
-  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:(plan?' tokens（規劃模式不設上限）':' tokens（不設上限）')):'';
+  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:(ask?' tokens':plan?' tokens（規劃模式不設上限）':' tokens（不設上限）')):'';
   const tf=$('#tfile');tf.textContent=s.transcript?`逐字稿：${s.transcript}`:'';tf.title=s.transcript||'';
   $('#people').innerHTML=s.participants.map(p=>{
     const lim=(p.max_calls&&!s.unlimited?`${p.calls}/${p.max_calls} 次`:`${p.calls} 次`)+`・≈${k(p.tokens)}`+(p.max_tokens&&!s.unlimited?`/${k(p.max_tokens)}`:'')+' tok';
@@ -2111,12 +2383,14 @@ function render(s){
   if(s.current){typing.hidden=false;typing.innerHTML=`${esc(s.current)} ${esc(s.current_task||'思考中')}`+(s.current_task?'，可能要幾分鐘':'')+'<i></i><i></i><i></i>'}else typing.hidden=true;
   if(near||first)log.scrollTop=log.scrollHeight;
   const run=s.status==='running'||s.status==='stopping';
-  $('#startBtn').disabled=run;$('#planBtn').disabled=run;$('#stopBtn').disabled=!run;$('#sayBtn').disabled=!s.topic;$('#exportBtn').disabled=!s.topic;
+  $('#startBtn').disabled=run;$('#planBtn').disabled=run;$('#askBtn').disabled=run;$('#stopBtn').disabled=!run;$('#sayBtn').disabled=!s.topic;$('#exportBtn').disabled=!s.topic;
   const mb=$('#moreBtn');mb.textContent=plan?'繼續':'再聊一輪';mb.disabled=run||!s.topic||(plan&&pl.finished);
   mb.title=plan?'從中斷的那一步接著做':'';
-  $('#planExportBtn').hidden=!(plan&&pl.final_id);
-  $('#sayIn').placeholder=plan?(pl.finished&&!run?'提出修改要求，例如：第二階段要在一週內完成（Enter 送出，規劃者會改出新版）':'補充需求（會給下一步參考；Enter 送出）'):'以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）';
-  if(first&&s.mode==='plan')setTab('plan');
+  const pe=$('#planExportBtn');pe.hidden=!(plan&&pl.final_id);pe.textContent=ask?'匯出答案':'匯出定案計畫';
+  pe.title=ask?'只匯出最新整理出的答案（HTML），transcripts 資料夾也會另存 Markdown':'只匯出定案版計畫（HTML），transcripts 資料夾也會另存 Markdown';
+  $('#sayIn').placeholder=ask?(pl.finished&&!run?'想追問什麼？（Enter 送出，大家會再一起查一輪）':'補充說明（會給下一步參考；Enter 送出）')
+    :plan?(pl.finished&&!run?'提出修改要求，例如：第二階段要在一週內完成（Enter 送出，規劃者會改出新版）':'補充需求（會給下一步參考；Enter 送出）'):'以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）';
+  if(first&&(s.mode==='plan'||s.mode==='ask'))setTab(s.mode);
   renderPickers(s.participants);
   const ri=$('#roundsIn');ri.max=s.max_rounds;if(first)ri.value=s.default_rounds;
   first=false;
@@ -2129,29 +2403,95 @@ async function poll(){
 $('#startBtn').onclick=async()=>{const t=$('#topicIn').value.trim();if(!t){toast('先輸入話題');return}
   const j=await api('/api/start',{topic:t,rounds:+$('#roundsIn').value||3,web:$('#webIn').checked,deep:$('#deepIn').checked});if(j&&!j.error)$('#topicIn').value=''};
 $('#moreBtn').onclick=()=>api('/api/more',{rounds:1});
-function setTab(t){tab=t;$('#tabChat').classList.toggle('on',t==='chat');$('#tabPlan').classList.toggle('on',t==='plan');
-  $('#chatPane').hidden=t!=='chat';$('#planPane').hidden=t!=='plan';
-  $('#empty').innerHTML=t==='plan'?'在下方寫下要完成的工作，按「開始規劃」<br>一位先提出計畫，其他人依序提出更好的版本，最後整合定案':'在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止'}
-$('#tabChat').onclick=()=>setTab('chat');$('#tabPlan').onclick=()=>setTab('plan');
-let pickKey='';
-function renderPickers(parts){
-  const names=parts.filter(p=>p.enabled).map(p=>p.name);
-  if(!plannerSel||!names.includes(plannerSel))plannerSel=names.includes('Claude')?'Claude':(names[0]||'');
-  const key=names.join('|')+'#'+plannerSel+'#'+[...revOff].join('|');if(key===pickKey)return;pickKey=key;
-  $('#plannerIn').innerHTML=names.map(n=>`<option ${n===plannerSel?'selected':''}>${esc(n)}</option>`).join('');
-  const rv=names.filter(n=>n!==plannerSel);
-  $('#revsIn').innerHTML='接手'+rv.map(n=>`<label class="tg ${revOff.has(n)?'':'on'}"><input type="checkbox" data-n="${esc(n)}" ${revOff.has(n)?'':'checked'}>${esc(n)}</label>`).join('');
-  $('#revsIn').querySelectorAll('input').forEach(c=>c.onchange=()=>{c.checked?revOff.delete(c.dataset.n):revOff.add(c.dataset.n);pickKey='';renderPickers(last.participants)});
+const MODEL_RE=/^[A-Za-z0-9][A-Za-z0-9._:\-\[\]]{0,79}$/;
+let mdlInfo={};
+function opt(v,l,sel){return `<option value="${esc(v)}" ${sel?'selected':''}>${esc(l)}</option>`}
+function fillSel(sel,txt,list,cur,deep){
+  const ids=list.map(o=>o.id);let h='';
+  if(deep)h+=opt('','（跟平常一樣）',cur==='');
+  if(cur&&!ids.includes(cur))h+=opt(cur,`${cur}（目前設定）`,true);
+  h+=list.map(o=>opt(o.id,o.id===cur?o.label+'（目前）':o.label,o.id===cur)).join('');
+  h+=opt('__custom__','其他（自己輸入）…',false);
+  sel.innerHTML=h;txt.hidden=true;txt.value='';
+  const info=sel.closest('.mline').nextElementSibling,show=()=>{const o=list.find(x=>x.id===sel.value);
+    info.textContent=o?o.desc:(sel.value==='__custom__'?'輸入完整的模型名稱':(sel.value?'不在目前的清單上':'深度思考時用平常的模型'))};
+  show();sel.onchange=()=>{txt.hidden=sel.value!=='__custom__';if(!txt.hidden)txt.focus();show()};
 }
-$('#plannerIn').onchange=e=>{plannerSel=e.target.value;pickKey='';renderPickers(last.participants)};
+async function loadModel(name,refresh){
+  const row=$(`#mdlRows .mrow[data-n="${CSS.escape(name)}"]`);if(!row)return;
+  row.querySelector('.mnote').textContent='查詢清單中…';
+  const j=await api('/api/models',{name,refresh:!!refresh});if(!j||j.error){row.querySelector('.mnote').textContent='無法取得清單';return}
+  mdlInfo[name]=j;row.querySelector('.mnote').textContent=j.note||'';
+  fillSel(row.querySelector('.msel'),row.querySelector('.mtxt'),j.options,j.model,false);
+  const d=row.querySelector('.dline');d.hidden=!j.has_deep_model;row.querySelector('.ddesc').hidden=!j.has_deep_model;
+  row.querySelector('.mfoot').hidden=j.has_deep_model;
+  if(j.has_deep_model)fillSel(row.querySelector('.dsel'),row.querySelector('.dtxt'),j.options,j.deep_model,true);
+}
+function openModels(refresh){
+  const parts=(last&&last.participants||[]).filter(p=>p.enabled);mdlInfo={};
+  $('#mdlRows').innerHTML=parts.map(p=>`<div class="mrow" data-n="${esc(p.name)}" style="--c:${esc(p.color)}">
+    <div class="mname"><span class="dot"></span><b>${esc(p.name)}</b><span class="mnote">查詢清單中…</span></div>
+    <div class="mline"><span>平常</span><select class="msel"><option>載入中…</option></select><input class="mtxt" hidden placeholder="輸入模型名稱" maxlength="80"></div>
+    <div class="mdesc"></div>
+    <div class="mline dline" hidden><span>深度思考</span><select class="dsel"></select><input class="dtxt" hidden placeholder="輸入模型名稱" maxlength="80"></div>
+    <div class="mdesc ddesc" hidden></div>
+    <div class="mfoot" hidden>開啟深度思考時用同一個模型，只是提高思考強度。</div>
+  </div>`).join('')||'<p class="mhint">目前沒有啟用的成員。</p>';
+  $('#mdlRemember').checked=false;$('#mdl').hidden=false;
+  parts.forEach(p=>loadModel(p.name,refresh));
+}
+function pick(sel,txt){return sel.value==='__custom__'?txt.value.trim():sel.value}
+$('#modelBtn').onclick=()=>openModels(false);
+$('#mdlRefresh').onclick=()=>Object.keys(mdlInfo).length?[...$('#mdlRows').querySelectorAll('.mrow')].forEach(r=>loadModel(r.dataset.n,true)):openModels(true);
+$('#mdlCancel').onclick=()=>{$('#mdl').hidden=true};
+$('#mdl').addEventListener('click',e=>{if(e.target.id==='mdl')$('#mdl').hidden=true});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#mdl').hidden=true});
+$('#mdlApply').onclick=async()=>{
+  const remember=$('#mdlRemember').checked,msgs=[];
+  for(const row of $('#mdlRows').querySelectorAll('.mrow')){
+    const n=row.dataset.n,info=mdlInfo[n];if(!info)continue;
+    const m=pick(row.querySelector('.msel'),row.querySelector('.mtxt'));
+    const d=info.has_deep_model?pick(row.querySelector('.dsel'),row.querySelector('.dtxt')):null;
+    if(!m||!MODEL_RE.test(m)||(d&&!MODEL_RE.test(d))){toast(`${n}：模型名稱只能用英文字母、數字和 . _ - : [ ]`);return}
+    if(m===info.model&&(d===null||d===info.deep_model)&&!remember)continue;
+    const body={name:n,model:m,remember};if(d!==null)body.deep_model=d;
+    const j=await api('/api/model',body);if(!j||j.error)return;msgs.push(j.message);
+  }
+  $('#mdl').hidden=true;toast(msgs.length?msgs.join('　'):'沒有變更');
+};
+const EMPTY={chat:'在下方輸入一個話題，按「開始新話題」<br>三位會輪流發言，你可以隨時插話或停止',
+  plan:'在下方寫下要完成的工作，按「開始規劃」<br>一位先提出計畫，其他人依序提出更好的版本，最後整合定案',
+  ask:'在下方輸入想問的問題，按「開始找答案」<br>一位先回答，其他人查證、補充或更正，最後整理出答案'};
+function setTab(t){tab=t;for(const x of ['chat','plan','ask']){$('#tab'+x[0].toUpperCase()+x.slice(1)).classList.toggle('on',t===x);$('#'+x+'Pane').hidden=t!==x}
+  $('#empty').innerHTML=EMPTY[t]}
+$('#tabChat').onclick=()=>setTab('chat');$('#tabPlan').onclick=()=>setTab('plan');$('#tabAsk').onclick=()=>setTab('ask');
+function picker(selId,boxId,label){
+  const st={sel:'',off:new Set(),key:''};
+  st.draw=parts=>{const names=parts.filter(p=>p.enabled).map(p=>p.name);
+    if(!st.sel||!names.includes(st.sel))st.sel=names.includes('Claude')?'Claude':(names[0]||'');
+    const key=names.join('|')+'#'+st.sel+'#'+[...st.off].join('|');if(key===st.key)return;st.key=key;
+    $(selId).innerHTML=names.map(n=>`<option ${n===st.sel?'selected':''}>${esc(n)}</option>`).join('');
+    $(boxId).innerHTML=label+names.filter(n=>n!==st.sel).map(n=>`<label class="tg ${st.off.has(n)?'':'on'}"><input type="checkbox" data-n="${esc(n)}" ${st.off.has(n)?'':'checked'}>${esc(n)}</label>`).join('');
+    $(boxId).querySelectorAll('input').forEach(c=>c.onchange=()=>{c.checked?st.off.delete(c.dataset.n):st.off.add(c.dataset.n);st.key='';st.draw(last.participants)})};
+  st.others=()=>last.participants.filter(p=>p.enabled).map(p=>p.name).filter(n=>n!==st.sel&&!st.off.has(n));
+  $(selId).onchange=e=>{st.sel=e.target.value;st.key='';st.draw(last.participants)};
+  return st}
+const planPick=picker('#plannerIn','#revsIn','接手'),askPick=picker('#askerIn','#helpersIn','一起查證');
+function renderPickers(parts){planPick.draw(parts);askPick.draw(parts)}
 $('#planDeepIn').onchange=e=>$('#planDeepTg').classList.toggle('on',e.target.checked);
 $('#planWebIn').onchange=e=>$('#planWebTg').classList.toggle('on',e.target.checked);
+$('#askWebIn').onchange=e=>$('#askWebTg').classList.toggle('on',e.target.checked);
+$('#askDeepIn').onchange=e=>$('#askDeepTg').classList.toggle('on',e.target.checked);
+$('#askBtn').onclick=async()=>{const t=$('#askIn').value.trim();if(!t){toast('先輸入問題');return}
+  const names=askPick.others();if(!names.length){toast('至少再選一位一起查證的 AI');return}
+  const j=await api('/api/ask',{question:t,answerer:askPick.sel,helpers:names,length:$('#askLenIn').value,web:$('#askWebIn').checked,deep:$('#askDeepIn').checked});
+  if(j&&!j.error)toast('開始找答案')};
 $('#planBtn').onclick=async()=>{const t=$('#planIn').value.trim();if(!t){toast('先寫下要完成的工作');return}
-  const names=last.participants.filter(p=>p.enabled).map(p=>p.name).filter(n=>n!==plannerSel&&!revOff.has(n));
+  const names=planPick.others();
   if(!names.length){toast('至少再選一位接手的 AI');return}
-  const j=await api('/api/plan',{request:t,planner:plannerSel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked,style:$('#styleIn').value});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
+  const j=await api('/api/plan',{request:t,planner:planPick.sel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked,style:$('#styleIn').value});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
 $('#planExportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export?final=1';document.body.appendChild(a);a.click();a.remove();
-  toast('定案計畫已下載；transcripts 資料夾裡也另存了 HTML 和 Markdown')};
+  toast((last&&last.mode==='ask'?'答案':'定案計畫')+'已下載；transcripts 資料夾裡也另存了 HTML 和 Markdown')};
 $('#webIn').onchange=e=>{$('#webTg').classList.toggle('on',e.target.checked);api('/api/options',{web:e.target.checked})};
 $('#deepIn').onchange=e=>{$('#deepTg').classList.toggle('on',e.target.checked);api('/api/options',{deep:e.target.checked})};
 $('#limIn').onchange=e=>{const on=e.target.checked;
@@ -2256,6 +2596,24 @@ class Handler(BaseHTTPRequestHandler):
             req = body.get("request") if isinstance(body.get("request"), str) else ""
             style = body.get("style") if body.get("style") in PLAN_STYLES else None
             err = room.start_plan(req, planner, reviewers, body.get("deep"), body.get("web"), style)
+        elif path == "/api/ask":
+            helpers = body.get("helpers")
+            if not (isinstance(helpers, list) and all(isinstance(x, str) for x in helpers)):
+                helpers = None
+            answerer = body.get("answerer") if isinstance(body.get("answerer"), str) else None
+            q = body.get("question") if isinstance(body.get("question"), str) else ""
+            length = body.get("length") if body.get("length") in ASK_LENGTHS else None
+            err = room.start_ask(q, answerer, helpers, body.get("deep"), body.get("web"), length)
+        elif path == "/api/models":         # 會在本機執行 agy models / codex debug models，所以放在需要 token 的 POST
+            name = body.get("name") if isinstance(body.get("name"), str) else ""
+            info = room.model_info(name, bool(body.get("refresh")))
+            return self._send(400 if info.get("error") else 200, info)
+        elif path == "/api/model":
+            name = body.get("name") if isinstance(body.get("name"), str) else ""
+            model = body.get("model") if isinstance(body.get("model"), str) else ""
+            deep = body.get("deep_model") if isinstance(body.get("deep_model"), str) else None
+            err, msg = room.set_model(name, model, deep, body.get("remember") is True)
+            return self._send(400 if err else 200, {"error": err} if err else {"ok": True, "message": msg})
         elif path == "/api/options":
             err = room.set_options(body.get("web"), body.get("deep"), body.get("unlimited"))
         elif path == "/api/more":
@@ -2471,6 +2829,124 @@ def verify_models(cfg):
         summary = [f"{n}：" + "、".join(f"{k} 改成 {v}" for k, v in ch.items()) for n, ch in changed.items()]
     print(flush=True)
     return summary
+
+
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-\[\]]{0,79}$")   # 擋掉空白和 & | 等符號（Windows .cmd 會經過 cmd.exe）
+CLAUDE_MODEL_CHOICES = [("sonnet", "預設：能力和速度平衡，自動用最新版"),
+                        ("opus", "最強：適合困難的工作，比較慢、用量比較多"),
+                        ("haiku", "最快、最省：適合簡單的工作")]
+
+# ChatGPT（Codex）模型清單附的說明是英文：已知的逐句翻譯，沒看過的依系列名稱說明，不會顯示英文
+CODEX_DESC_ZH = {
+    "Fast, go-to model for coding and everyday work.": "主力款：速度快，適合寫程式和日常工作",
+    "Our most capable model for complex coding and professional work.": "最強款：適合複雜、專業的工作，用量比較多",
+    "Efficient model that excels at visual understanding and computer use.": "效率款：擅長看圖和操作電腦",
+    "Previous generation model for coding and everyday work.": "上一代主力款：適合寫程式和日常工作",
+    "Previous generation model for complex coding and professional work.": "上一代最強款：適合複雜、專業的工作",
+    "Legacy model for coding and everyday work.": "舊版主力款",
+    "Fast and affordable model for easier tasks.": "輕量款：快又省，適合簡單的任務",
+    "Legacy balanced model for agentic coding.": "舊版平衡款",
+    "Legacy fast model for simpler tasks.": "舊版輕量款：適合簡單的任務",
+    "Legacy coding model.": "舊版模型",
+}
+CODEX_TIER_ZH = {"sol": "主力款：速度快，適合寫程式和日常工作", "astra": "最強款：適合複雜、專業的工作，用量比較多",
+                 "terra": "效率款：擅長看圖和操作電腦", "luna": "輕量款：快又省，適合簡單的任務"}
+# Gemini（agy）只給模型代號，這裡依系列和思考強度補上說明
+AGY_FAMILY_ZH = [("hydrogen", "Gemini 4 Hydrogen：快速、適合日常工作，各方案都能用，最省額度"),
+                 ("neon", "Gemini 4 Neon：介於 Hydrogen 和 Carbon 之間的高階模型（Google AI Pro／Ultra）"),
+                 ("carbon", "Gemini 4 Carbon：最強，適合長時間、困難的任務，用量最多"),
+                 ("flash", "Gemini Flash：快速、省額度"), ("pro", "Gemini Pro：能力較強，用量較多")]
+EFFORT_ZH = {"low": "思考強度低，最快最省", "medium": "思考強度中等", "high": "思考強度高，比較慢、用量較多",
+             "xhigh": "思考強度最高，最慢、用量最多", "max": "思考強度最大，最慢、用量最多"}
+
+
+def codex_desc_zh(m):
+    en = str(m.get("description") or "").strip()
+    zh = CODEX_DESC_ZH.get(en)
+    if not zh:
+        zh = CODEX_TIER_ZH.get(str(m.get("slug", "")).rsplit("-", 1)[-1].lower(), "")
+        low = en.lower()
+        if low.startswith("legacy"):
+            zh = "舊版" + (zh.split("：")[0] if zh else "模型")
+        elif low.startswith("previous generation"):
+            zh = "上一代" + (zh or "模型")
+        zh = zh or "（官方沒有提供說明）"
+    up = ((m.get("upgrade") or {}).get("model"))
+    return zh + (f"；官方建議改用 {up}" if up else "")
+
+
+def agy_desc_zh(slug):
+    sl = slug.lower()
+    if sl.startswith("claude"):
+        return "Anthropic 的 Claude，透過 Antigravity 使用（算 Google 的額度）"
+    if sl.startswith("gpt"):
+        return "OpenAI 的開放權重模型，透過 Antigravity 使用（算 Google 的額度）"
+    fam = next((z for k, z in AGY_FAMILY_ZH if k in sl), "Gemini 模型")
+    eff = effort_of(slug)
+    return fam + (f"；{EFFORT_ZH[eff]}" if eff in EFFORT_ZH else "")
+
+
+AGY_FAMILY_SHORT = {"hydrogen": "快速省額度", "neon": "高階", "carbon": "最強", "flash": "快速", "pro": "較強"}
+EFFORT_SHORT = {"low": "思考少", "medium": "思考中等", "high": "思考多", "xhigh": "思考最多", "max": "思考最多"}
+
+
+def agy_short_zh(slug):
+    sl = slug.lower()
+    if sl.startswith(("claude", "gpt")):
+        return "透過 Antigravity"
+    fam = next((v for k, v in AGY_FAMILY_SHORT.items() if k in sl), "")
+    eff = EFFORT_SHORT.get(effort_of(slug) or "", "")
+    return "・".join(x for x in (fam, eff) if x)
+
+
+def opt_item(mid, desc, short=None):
+    short = desc.split("；")[0] if short is None else short
+    return {"id": mid, "label": f"{mid}　{short}" if short else mid, "desc": desc}
+_MODEL_LIST_CACHE = {}
+_MODEL_LIST_LOCK = threading.Lock()
+
+
+def model_options(p, refresh=False):
+    """列出這位可以選的模型（不花額度，快取 10 分鐘）。回傳 (選項 [{id, label}], 說明, codex 模型目錄)。"""
+    key = (p["provider"], p["command"])
+    with _MODEL_LIST_LOCK:
+        hit = _MODEL_LIST_CACHE.get(key)
+    if hit and not refresh and time.time() - hit[0] < 600:
+        return hit[1], hit[2], hit[3]
+    prov, opts, note, cat = p["provider"], [], "", {}
+    if prov == "claude":
+        opts = [opt_item(a, d) for a, d in CLAUDE_MODEL_CHOICES]
+        note = "Claude 用別名，會自動指向最新版；也可以選「其他」輸入完整的模型名稱。"
+    elif prov == "gemini":
+        note = "Gemini CLI 已不支援個人帳號；請在「其他」輸入模型名稱。"
+    else:
+        exe = resolve_exe(p["command"])
+        if not exe:
+            note = f"找不到 {p['command']}，無法列出模型；可以選「其他」自己輸入。"
+        else:
+            prepare_sandbox()
+            try:
+                if prov == "antigravity":
+                    slugs = list_agy_models(exe)
+                    gem = [x for x in slugs if x.lower().startswith("gemini")]
+                    opts = [opt_item(x, agy_desc_zh(x), agy_short_zh(x)) for x in gem + [x for x in slugs if x not in gem]]
+                    note = "清單來自 agy models（你的帳號目前能用的模型）。" if slugs else "無法取得清單（可能還沒登入或沒有網路）。"
+                elif prov == "openai":
+                    cat = codex_catalog(exe)
+                    listed = sorted((m for m in cat.values() if m.get("visibility") == "list"),
+                                    key=lambda m: m.get("priority", 999))
+                    opts = [opt_item(m["slug"], codex_desc_zh(m)) for m in listed]
+                    note = "清單來自 codex debug models（你的帳號目前能用的模型）。" if listed else "無法取得清單。"
+            except Exception as e:
+                note = f"無法取得清單：{oneline(str(e), 100)}"
+    if opts:
+        with _MODEL_LIST_LOCK:
+            _MODEL_LIST_CACHE[key] = (time.time(), opts, note, cat)
+    return opts, note, cat
+
+
+def model_field(p):
+    return "api_model" if p["backend"] == "api" else "model"
 
 
 def repair_after_error(cfg, p):

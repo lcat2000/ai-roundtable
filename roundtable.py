@@ -1222,11 +1222,11 @@ class Room:
                 return ("一起找答案" + ("・上網查證" if web else "・不上網") + ("・深度思考" if self.deep else "")
                         + (f"・每則約 {n} 字內" if n else "・不限字數") + ("・不設上限" if self.unlimited else ""))
             return ("工作規劃" + ("・上網查證" if web else "・不上網") + ("・深度思考" if self.deep else "")
-                    + "・不受圓桌上限限制")
+                    + ("・不設上限" if self.unlimited else "・照每日上限"))
         on = [x for x, v in (("上網查資料", self.web), ("深度思考", self.deep), ("不設上限", self.unlimited)) if v]
         return "、".join(on) if on else "標準模式（不上網、低思考強度）"
 
-    def start(self, topic, rounds, web=None, deep=None):
+    def start(self, topic, rounds, web=None, deep=None, unlimited=None):
         topic = (topic or "").strip()
         if not topic:
             return "請輸入主題"
@@ -1237,12 +1237,14 @@ class Room:
                 self.web = bool(web)
             if deep is not None:
                 self.deep = bool(deep)
+            if unlimited is not None:
+                self.unlimited = bool(unlimited)
             self._reset()
             self.topic = topic[:500]
             self._add("sys", "", f"新話題：{self.topic}　（{self.modes_text()}）")
             return self._launch(rounds)
 
-    def start_plan(self, request, planner=None, reviewers=None, deep=None, web=None, style=None):
+    def start_plan(self, request, planner=None, reviewers=None, deep=None, web=None, style=None, unlimited=True):
         request = (request or "").strip()[:4000]
         if not request:
             return "請先寫下要完成的工作"
@@ -1261,6 +1263,8 @@ class Room:
                 return "正在進行中，請先按「停止」"
             if deep is not None:
                 self.deep = bool(deep)
+            if unlimited is not None:
+                self.unlimited = bool(unlimited)
             self._reset()
             self.mode = "plan"
             first = re.split(r"[，,。；;！!？?]", request.splitlines()[0].strip())[0].strip()
@@ -1276,7 +1280,7 @@ class Room:
             self.plan["request_id"] = self._add("mod", self.cfg["moderator_name"], request)["id"]
             return self._launch_plan()
 
-    def start_ask(self, question, answerer=None, helpers=None, deep=None, web=None, length=None):
+    def start_ask(self, question, answerer=None, helpers=None, deep=None, web=None, length=None, unlimited=None):
         question = (question or "").strip()[:4000]
         if not question:
             return "請先輸入問題"
@@ -1296,6 +1300,8 @@ class Room:
                 return "正在進行中，請先按「停止」"
             if deep is not None:
                 self.deep = bool(deep)
+            if unlimited is not None:
+                self.unlimited = bool(unlimited)
             self._reset()
             self.mode = "ask"
             first = re.split(r"[，,。；;！!？?]", question.splitlines()[0].strip())[0].strip()
@@ -1536,12 +1542,12 @@ class Room:
                 if p is None:
                     ended_by = f"{name} 沒有啟用，無法進行「{PLAN_STEP_VERB[kind]}」。"
                     break
-                if self.mode == "ask" and not self.unlimited:      # 一起找答案照一般對談的每日上限
+                if not self.unlimited:      # 沒勾「不設上限」時，照一般對談的每日上限
                     why = block_reason(p, self.usage)
                     if why:
                         with self.lock:
                             pl["states"][i] = "failed"
-                            if kind == "verify" and any(k == "summary" for k, _ in pl["steps"][i + 1:]):
+                            if kind in CHECK_KINDS and any(k in FINAL_KINDS for k, _ in pl["steps"][i + 1:]):
                                 self._add("sys", "", f"{name}：{why}，這次先略過。")
                                 pl["next"] = i + 1
                                 continue
@@ -1729,8 +1735,7 @@ class Room:
                 parts.append({
                     "name": p["name"], "color": p["color"], "label": label,
                     "enabled": p["enabled"],
-                    "disabled": self.disabled.get(p["name"]) or (None if (self.unlimited or self.mode == "plan")
-                                                                 else block_reason(p, self.usage)),
+                    "disabled": self.disabled.get(p["name"]) or (None if self.unlimited else block_reason(p, self.usage)),
                     "calls": u["calls"], "max_calls": p["daily_max_calls"],
                     "tokens": u["tokens"], "max_tokens": p["daily_max_tokens"],
                 })
@@ -2263,8 +2268,9 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
   <label title="後面的人要做什麼">做法 <select id="styleIn"><option value="improve" selected>提出更好的版本</option><option value="review">只挑問題</option></select></label>
   <label class="tg on" id="planWebTg" title="讓每一步上網查證事實、規定、工具與價格"><input type="checkbox" id="planWebIn" checked>上網查證</label>
   <label class="tg on" id="planDeepTg" title="提高思考強度；比較慢、用量比較多"><input type="checkbox" id="planDeepIn" checked>深度思考</label>
+  <label class="tg warn on" id="planLimTg" title="圓桌不擋每日次數與 token 上限；各平台自己的額度仍然有效，用量照樣記錄"><input type="checkbox" id="planLimIn" checked>不設上限</label>
   <button id="planBtn" class="primary">開始規劃</button></div>
- <div class="row"><span class="tgnote">流程：一位提出計畫 → 其他人依序接手，提出更好的完整版本（或只挑問題）→ 規劃者比較各版本，整合定案。不受圓桌的次數與 token 上限限制（各平台自己的額度仍然有效）；每一步可能要幾分鐘。</span></div>
+ <div class="row"><span class="tgnote">流程：一位提出計畫 → 其他人依序接手，提出更好的完整版本（或只挑問題）→ 規劃者比較各版本，整合定案。勾「不設上限」時不受圓桌的每日次數與 token 上限（各平台自己的額度仍然有效）；每一步可能要幾分鐘。</span></div>
  </div>
  <div id="askPane" hidden>
  <div class="row"><textarea id="askIn" maxlength="4000" placeholder="輸入想問的問題，例如：台灣的勞工一年有幾天特休？年資未滿一年怎麼算？"></textarea></div>
@@ -2272,8 +2278,9 @@ select{font:inherit;font-size:13px;color:inherit;background:var(--bg);border:1px
   <label title="每則回覆的字數">字數 <select id="askLenIn"><option value="none" selected>不限</option><option value="short">精簡（約 300 字）</option><option value="medium">適中（約 600 字）</option><option value="long">詳細（約 1200 字）</option></select></label>
   <label class="tg on" id="askWebTg" title="讓每一步上網查證"><input type="checkbox" id="askWebIn" checked>上網查證</label>
   <label class="tg" id="askDeepTg" title="提高思考強度；比較慢、用量比較多"><input type="checkbox" id="askDeepIn">深度思考</label>
+  <label class="tg warn" id="askLimTg" title="圓桌不擋每日次數與 token 上限；各平台自己的額度仍然有效，用量照樣記錄"><input type="checkbox" id="askLimIn">不設上限</label>
   <button id="askBtn" class="primary">開始找答案</button></div>
- <div class="row"><span class="tgnote">流程：一位先回答 → 其他人查證、補充或更正 → 先回答的人整理出答案；答案出來後可以直接追問。照一般對談的每日上限計算。</span></div>
+ <div class="row"><span class="tgnote">流程：一位先回答 → 其他人查證、補充或更正 → 先回答的人整理出答案；答案出來後可以直接追問。沒勾「不設上限」時照每日上限計算（各平台自己的額度一律有效）。</span></div>
  </div>
  <div class="row"><input type="text" id="sayIn" maxlength="1000" placeholder="以主持人身分插話（Enter 送出；沒在聊時送出會讓大家各回一次）">
   <button id="sayBtn">插話</button><button id="moreBtn">再聊一輪</button><button id="stopBtn" class="danger">停止</button><button id="exportBtn" title="把這場對談存成一個獨立的 HTML 檔，可直接寄給別人或上傳">匯出分享頁</button><button id="planExportBtn" class="primary" hidden title="只匯出定案版計畫（HTML），transcripts 資料夾也會另存 Markdown">匯出定案計畫</button></div>
@@ -2370,8 +2377,10 @@ function render(s){
   if(plan){const mark={done:' ✓',running:' …',failed:' ✗',pending:''};
     $('#modes').innerHTML='<span class="steps">'+vis.map((x,i)=>`<span class="step ${x.state}">${i+1}. ${esc(x.name)} ${esc(x.verb)}${mark[x.state]||''}</span>`).join('')+'</span>'}
   else $('#modes').innerHTML=s.topic?`<span class="mode ${s.web?'on':''}">${s.web?'上網：開':'上網：關'}</span> <span class="mode ${s.deep?'on':''}">${s.deep?'深度思考：開':'深度思考：關'}</span>`:'';
-  $('#limIn').checked=!!s.unlimited;$('#limTg').classList.toggle('on',!!s.unlimited);$('#unl').hidden=!s.unlimited;
-  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:(ask?' tokens':plan?' tokens（規劃模式不設上限）':' tokens（不設上限）')):'';
+  if(first||s.mode==='chat'){$('#limIn').checked=!!s.unlimited;$('#limTg').classList.toggle('on',!!s.unlimited)}
+  $('#unl').hidden=!s.unlimited;
+  if(plan){const f=ask?'ask':'plan';$('#'+f+'LimIn').checked=!!s.unlimited;$('#'+f+'LimTg').classList.toggle('on',!!s.unlimited)}
+  $('#meter').textContent=s.topic?`本話題 ≈ ${k(s.session_tokens)}`+(s.session_max_tokens?` / ${k(s.session_max_tokens)} tokens`:(plan?' tokens':' tokens（不設上限）')):'';
   const tf=$('#tfile');tf.textContent=s.transcript?`逐字稿：${s.transcript}`:'';tf.title=s.transcript||'';
   $('#people').innerHTML=s.participants.map(p=>{
     const lim=(p.max_calls&&!s.unlimited?`${p.calls}/${p.max_calls} 次`:`${p.calls} 次`)+`・≈${k(p.tokens)}`+(p.max_tokens&&!s.unlimited?`/${k(p.max_tokens)}`:'')+' tok';
@@ -2401,7 +2410,7 @@ async function poll(){
   finally{setTimeout(poll,1500)}
 }
 $('#startBtn').onclick=async()=>{const t=$('#topicIn').value.trim();if(!t){toast('先輸入話題');return}
-  const j=await api('/api/start',{topic:t,rounds:+$('#roundsIn').value||3,web:$('#webIn').checked,deep:$('#deepIn').checked});if(j&&!j.error)$('#topicIn').value=''};
+  const j=await api('/api/start',{topic:t,rounds:+$('#roundsIn').value||3,web:$('#webIn').checked,deep:$('#deepIn').checked,unlimited:$('#limIn').checked});if(j&&!j.error)$('#topicIn').value=''};
 $('#moreBtn').onclick=()=>api('/api/more',{rounds:1});
 const MODEL_RE=/^[A-Za-z0-9][A-Za-z0-9._:\-\[\]]{0,79}$/;
 let mdlInfo={};
@@ -2484,19 +2493,22 @@ $('#askWebIn').onchange=e=>$('#askWebTg').classList.toggle('on',e.target.checked
 $('#askDeepIn').onchange=e=>$('#askDeepTg').classList.toggle('on',e.target.checked);
 $('#askBtn').onclick=async()=>{const t=$('#askIn').value.trim();if(!t){toast('先輸入問題');return}
   const names=askPick.others();if(!names.length){toast('至少再選一位一起查證的 AI');return}
-  const j=await api('/api/ask',{question:t,answerer:askPick.sel,helpers:names,length:$('#askLenIn').value,web:$('#askWebIn').checked,deep:$('#askDeepIn').checked});
+  const j=await api('/api/ask',{question:t,answerer:askPick.sel,helpers:names,length:$('#askLenIn').value,web:$('#askWebIn').checked,deep:$('#askDeepIn').checked,unlimited:$('#askLimIn').checked});
   if(j&&!j.error)toast('開始找答案')};
 $('#planBtn').onclick=async()=>{const t=$('#planIn').value.trim();if(!t){toast('先寫下要完成的工作');return}
   const names=planPick.others();
   if(!names.length){toast('至少再選一位接手的 AI');return}
-  const j=await api('/api/plan',{request:t,planner:planPick.sel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked,style:$('#styleIn').value});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
+  const j=await api('/api/plan',{request:t,planner:planPick.sel,reviewers:names,deep:$('#planDeepIn').checked,web:$('#planWebIn').checked,style:$('#styleIn').value,unlimited:$('#planLimIn').checked});if(j&&!j.error)toast('開始規劃：每一步可能要幾分鐘')};
 $('#planExportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export?final=1';document.body.appendChild(a);a.click();a.remove();
   toast((last&&last.mode==='ask'?'答案':'定案計畫')+'已下載；transcripts 資料夾裡也另存了 HTML 和 Markdown')};
 $('#webIn').onchange=e=>{$('#webTg').classList.toggle('on',e.target.checked);api('/api/options',{web:e.target.checked})};
 $('#deepIn').onchange=e=>{$('#deepTg').classList.toggle('on',e.target.checked);api('/api/options',{deep:e.target.checked})};
-$('#limIn').onchange=e=>{const on=e.target.checked;
-  if(on&&!confirm('開啟「不設上限」後，圓桌不會再擋每日與每場上限，只剩各平台自己的額度。\n用量照樣記錄，連續出錯仍會自動暫停。確定要開啟嗎？')){e.target.checked=false;return}
-  $('#limTg').classList.toggle('on',on);api('/api/options',{unlimited:on})};
+const limOk=on=>!on||confirm('開啟「不設上限」後，圓桌不會再擋每日與每場上限，只剩各平台自己的額度。\n用量照樣記錄。確定要開啟嗎？');
+$('#limIn').onchange=e=>{const on=e.target.checked;if(!limOk(on)){e.target.checked=false;return}
+  $('#limTg').classList.toggle('on',on);if(last&&last.mode==='chat'&&last.topic)api('/api/options',{unlimited:on})};
+for(const [flow,inp,tg] of [['plan','#planLimIn','#planLimTg'],['ask','#askLimIn','#askLimTg']])
+  $(inp).onchange=e=>{const on=e.target.checked;if(!limOk(on)){e.target.checked=false;return}
+    $(tg).classList.toggle('on',on);if(last&&last.mode===flow&&last.topic)api('/api/options',{unlimited:on})};
 $('#stopBtn').onclick=()=>api('/api/stop');
 $('#exportBtn').onclick=()=>{const a=document.createElement('a');a.href='/api/export';document.body.appendChild(a);a.click();a.remove();
   toast('分享頁已下載；transcripts 資料夾裡也另存了一份')};
@@ -2586,8 +2598,9 @@ class Handler(BaseHTTPRequestHandler):
         room = self.server.room
         path = urlparse(self.path).path
         if path == "/api/start":
+            unl = body.get("unlimited") if isinstance(body.get("unlimited"), bool) else None
             err = room.start(body.get("topic"), body.get("rounds") or room.cfg["default_rounds"],
-                             body.get("web"), body.get("deep"))
+                             body.get("web"), body.get("deep"), unl)
         elif path == "/api/plan":
             reviewers = body.get("reviewers")
             if not (isinstance(reviewers, list) and all(isinstance(x, str) for x in reviewers)):
@@ -2595,7 +2608,8 @@ class Handler(BaseHTTPRequestHandler):
             planner = body.get("planner") if isinstance(body.get("planner"), str) else None
             req = body.get("request") if isinstance(body.get("request"), str) else ""
             style = body.get("style") if body.get("style") in PLAN_STYLES else None
-            err = room.start_plan(req, planner, reviewers, body.get("deep"), body.get("web"), style)
+            unl = body.get("unlimited") if isinstance(body.get("unlimited"), bool) else True
+            err = room.start_plan(req, planner, reviewers, body.get("deep"), body.get("web"), style, unl)
         elif path == "/api/ask":
             helpers = body.get("helpers")
             if not (isinstance(helpers, list) and all(isinstance(x, str) for x in helpers)):
@@ -2603,7 +2617,8 @@ class Handler(BaseHTTPRequestHandler):
             answerer = body.get("answerer") if isinstance(body.get("answerer"), str) else None
             q = body.get("question") if isinstance(body.get("question"), str) else ""
             length = body.get("length") if body.get("length") in ASK_LENGTHS else None
-            err = room.start_ask(q, answerer, helpers, body.get("deep"), body.get("web"), length)
+            unl = body.get("unlimited") if isinstance(body.get("unlimited"), bool) else None
+            err = room.start_ask(q, answerer, helpers, body.get("deep"), body.get("web"), length, unl)
         elif path == "/api/models":         # 會在本機執行 agy models / codex debug models，所以放在需要 token 的 POST
             name = body.get("name") if isinstance(body.get("name"), str) else ""
             info = room.model_info(name, bool(body.get("refresh")))
